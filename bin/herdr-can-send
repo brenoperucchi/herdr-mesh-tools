@@ -77,9 +77,15 @@ def main():
         pass  # optional diagnostic must not change guard/dispatcher semantics
     code, rotulo, detalhe, tipo, texto = decidir(info, args.allow_working)
     if args.json:
-        print(json.dumps({"alvo": args.alvo, "pane": info["pane_id"], "pode_enviar": code == 0, "codigo": code,
-                          "tipo_caixa": tipo, "texto": texto, "status": core.effective_status(info),
-                          "detalhe": detalhe}, ensure_ascii=False))
+        doc = {"alvo": args.alvo, "pane": info["pane_id"], "pode_enviar": code == 0, "codigo": code,
+               "tipo_caixa": tipo, "texto": texto, "status": core.effective_status(info),
+               "detalhe": detalhe}
+        if tipo == "dialogo" and core.BG_SELECTOR_MOTIVO in detalhe:
+            # Stable markers for consumers (the vigia keyed on code 1 + "● main"). `dialog_kind` is the English
+            # technical name (project rule); `subtipo` is kept as the transition alias agreed with the vigia owner.
+            doc["dialog_kind"] = "background_agent_selector"
+            doc["subtipo"] = "seletor_agentes"
+        print(json.dumps(doc, ensure_ascii=False))
     else:
         print(f"{rotulo}: {detalhe}")
     sys.exit(code)

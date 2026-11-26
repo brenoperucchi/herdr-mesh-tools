@@ -1204,6 +1204,102 @@ def _log_compose_block(pane_id, compose, motivo):
         pass
 
 
+# Claude Code selection form (AskUserQuestion and similar): the option cursor row
+# starts with the same "❯" glyph as the compose box, so it was read as a human
+# draft ("1. A", exit 1). Herdr itself reports the agent as `blocked` with rule
+# live_blocked_form. Real footer, measured 2026-11-26 on Claude Code 2.1.332:
+#   "Enter to select · ↑/↓ to navigate · Esc to cancel"
+# Only the last lines count, so a footer left in older scrollback does not arm it.
+_SELECTION_FOOTER = re.compile(r"Enter to (?:select|confirm)\b.*?\bEsc to cancel", re.IGNORECASE)
+_SELECTION_CURSOR = re.compile(r"^\s*❯\s*\d+\.\s")
+_SELECTION_RULE = re.compile(r"^\s*[─━]{10,}\s*$")
+_SELECTION_OPTION = re.compile(r"^\s*\d+\.\s")
+_COMPOSE_AFTER_FORM = re.compile(r"^\s*❯(?!\s*\d+\.)")
+
+
+def _selection_dialog(text):
+    """Active Claude selection form. Inside the last 24 non-empty lines: the footer must END the screen (only
+    horizontal rules may follow it; a wrapped footer is tolerated), a horizontal rule must precede the option
+    cursor row (`❯ N.`), there must be at least two numbered rows (cursor included, so the cursor may sit on the
+    last option) and no new compose row (`❯` not followed by a number) after the cursor. A footer quoted in a
+    reply or in a draft is followed by the compose frame or the status line, so it never ends the screen.
+    Residual limits (round 229, accepted; all err toward refusing to send): (a) a draft that quotes the exact
+    footer, has two numbered rows and whose capture ends at the compose frame without a status line is read as
+    a dialog (exit 2 instead of 1); (b) a footer wrapped over three lines is not recognized.
+    Known limit: a named-session task panel after the footer hides it; the agent is then `blocked` and
+    herdr-can-send still refuses (exit 1 if the form's cursor row falls in the legacy compose window, else 3)."""
+    window = [ln for ln in text.splitlines()[-24:] if ln.strip()]
+    body = [ln for ln in window if not _SELECTION_RULE.match(ln)]
+    if len(body) < 2 or not re.search(r"Esc to cancel\s*$", body[-1], re.IGNORECASE):
+        return False
+    if not _SELECTION_FOOTER.search(" ".join(t.strip() for t in body[-2:])):
+        return False
+    cursor = next((k for k in range(len(window) - 1, -1, -1) if _SELECTION_CURSOR.match(window[k])), None)
+    if cursor is None or not any(_SELECTION_RULE.match(ln) for ln in window[:cursor]):
+        return False
+    if any(_COMPOSE_AFTER_FORM.match(ln) for ln in window[cursor + 1:]):
+        return False
+    return sum(1 for ln in window if _SELECTION_OPTION.match(ln) or _SELECTION_CURSOR.match(ln)) >= 2
+
+
+# Claude Code background-agents selector (F2, 2026-11-26, real pane of an agent with a subagent running): it is drawn
+# BELOW the compose box. The compose row stays empty, but the selector's own cursor row (`❯ ● main`) starts with the
+# same glyph, so the last `❯` of the screen was read as a human draft ("● main", exit 1). The selector has focus,
+# so sending text now is not safe either: it is a dialog (exit 2), not a draft. Shape: a `↑/↓ to select` line, then
+# only agent rows (`❯ ● name`, `  ◯ name  description  time · tokens`) up to the end of the screen.
+_BG_SELECTOR_FOOTER = re.compile(r"^\s*↑/↓ to select\s*$", re.IGNORECASE)
+_BG_SELECTOR_CURSOR = re.compile(r"^\s*❯\s*[●◯○]\s+\S")
+_BG_SELECTOR_ROW = re.compile(r"^\s*(?:❯\s*)?[●◯○]\s+\S")
+_BG_SELECTOR_CONT = re.compile(r"^\s{4,}(?![›❯>](?:\s|$))\S")
+_BG_RULE = re.compile(r"^\s*[─━]{10,}\s*$")
+BG_SELECTOR_MOTIVO = "seletor de agentes em segundo plano aberto"
+
+
+def _background_selector(text):
+    """The footer sits right under the compose frame (rule, `❯ ...` row, rule), then only agent rows follow, with
+    exactly one cursor row anywhere in the list and optional indented continuation lines. A footer quoted
+    in a reply has no compose frame directly above it."""
+    window = [ln for ln in text.splitlines()[-24:] if ln.strip()]
+    foot = next((k for k in range(len(window) - 1, -1, -1) if _BG_SELECTOR_FOOTER.match(window[k])), None)
+    if foot is None or foot < 3:
+        return False
+    if not (_BG_RULE.match(window[foot - 1]) and window[foot - 2].lstrip().startswith("❯")
+            and _BG_RULE.match(window[foot - 3])):
+        return False
+    rows = window[foot + 1:]
+    if not rows or not _BG_SELECTOR_ROW.match(rows[0]):
+        return False
+    cursors = 0
+    for r in rows:
+        if _BG_SELECTOR_CURSOR.match(r):
+            cursors += 1
+        elif not (_BG_SELECTOR_ROW.match(r) or _BG_SELECTOR_CONT.match(r)):
+            return False
+    return cursors == 1
+
+
+def _without_selector_rows(text):
+    """Text of a validated background selector minus its agent ROW lines (where a task description may contain
+    words like "do you trust"), blanked in place. Continuation lines stay: a marker there is ambiguous, so it keeps
+    the generic refusal."""
+    lines = text.splitlines()
+    foot = next((k for k in range(len(lines) - 1, -1, -1) if _BG_SELECTOR_FOOTER.match(lines[k])), None)
+    if foot is None:
+        return text
+    # Blank the agent rows instead of dropping them, so the marker window keeps the original physical positions
+    # (dropping lines would pull old history into the last-8-lines window).
+    # The trailing "\n" keeps a blanked/empty LAST line as a physical line (join + splitlines would drop it).
+    return "\n".join(lines[:foot + 1] + ["" if _BG_SELECTOR_ROW.match(ln) else ln for ln in lines[foot + 1:]]) + "\n"
+
+
+def _pending_marker(text):
+    lowered = "\n".join(text.splitlines()[-8:]).lower()
+    for marker in _PENDING_MARKERS:
+        if marker in lowered:
+            return marker
+    return None
+
+
 _SHELL_NAMES = frozenset({"bash", "zsh", "fish", "sh", "dash", "ksh", "nu"})
 _SHELL_TAIL_RE = re.compile(r"\[ble: exit \d+\]|: command not found\b|: comando não encontrado\b", re.IGNORECASE)
 
@@ -1272,10 +1368,18 @@ def classify_composition(pane_id, lines=12):
             and re.search(r"(?m)^.*2\.\s*Cancel\s+Keep the current goal", screen)):
         return "dialogo", "", "Codex Replace goal pendente"
     text = "\n".join(screen.splitlines()[-lines:])
-    lowered = "\n".join(text.splitlines()[-8:]).lower()
-    for marker in _PENDING_MARKERS:
-        if marker in lowered:
-            return "dialogo", "", f"marcador {marker!r}"
+    # The validated background-agents selector wins over a generic marker that only appears inside an agent's
+    # description (e.g. "do you trust" in a task name), so the vigia still gets the specific subtype.
+    if _background_selector(screen):
+        outside = _pending_marker(_without_selector_rows(screen))
+        if outside:
+            return "dialogo", "", f"marcador {outside!r}"
+        return "dialogo", "", BG_SELECTOR_MOTIVO
+    marker = _pending_marker(text)
+    if marker:
+        return "dialogo", "", f"marcador {marker!r}"
+    if _selection_dialog(screen):
+        return "dialogo", "", "Claude selecao aberta (Enter to select)"
     compose = None
     for line in text.splitlines():
         m = _COMPOSE_LINE_RE.match(line.strip())
@@ -1307,19 +1411,26 @@ def pane_looks_busy_with_human_input(pane_id, lines=12, *, check_composition=Tru
     trata como suspeito (falha segura, não silenciosa)."""
     try:
         out = subprocess.run(
-            herdr_argv("pane", "read", pane_id, "--source", "detection", "--lines", str(lines)),
+            herdr_argv("pane", "read", pane_id, "--source", "detection", "--lines", str(max(lines, 60))),
             capture_output=True, text=True, timeout=CLI_TIMEOUT_S,
         )
     except subprocess.TimeoutExpired:
         return True, "timeout lendo o pane pra checar composição — tratando como suspeito"
     if out.returncode != 0:
         return True, f"falha lendo pane pra checar composição: {out.stderr.strip()}"
-    text = out.stdout
+    full_text = out.stdout
+    # Legacy heuristics keep their original window; only the selection-form
+    # check sees the whole (>= 60 line) read, like classify_composition.
+    text = "\n".join(full_text.splitlines()[-lines:])
     # O source `detection` inclui prompts já enviados que ainda estão no
     # buffer. A caixa atual é o ÚLTIMO marcador `❯`/`›`; olhar o primeiro
     # confundia o histórico de uma revisão com um rascunho humano (observado
     # no piloto herdr-20). O Codex também deixa um placeholder explícito
     # quando a caixa está vazia.
+    if _selection_dialog(full_text):
+        return True, "pane mostra formulário de seleção aberto (Enter to select)"
+    if _background_selector(full_text):
+        return True, "pane mostra o seletor de agentes em segundo plano aberto (seletor)"
     compose = None
     for line in text.splitlines():
         m = _COMPOSE_LINE_RE.match(line.strip())
