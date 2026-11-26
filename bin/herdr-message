@@ -8,7 +8,7 @@ import sqlite3
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _herdr_message_ledger import Ledger, MessageError, encode, same_endpoint
+from _herdr_message_ledger import FAILED_WINDOW_SECONDS, Ledger, MessageError, encode, same_endpoint
 from _herdr_message_runtime import Runtime
 from _herdr_message_worker import Worker, healthy
 
@@ -16,14 +16,22 @@ from _herdr_message_worker import Worker, healthy
 # health --deferred: o observador vê a fila de entregas só dos destinos do piloto; qualquer
 # outro caller provado vê apenas a própria. Mesma lista e mesma regra do `overdue`
 # (DECISAO-COORDENADOR-LEITURA-PEDIDOS-ATRASADOS-20261117-1843.txt, item 2: space fora da
-# lista nunca aparece, nem como contagem). Cópia da lista de 2026-11-17; ao integrar com o
-# `overdue`, apontar as duas para a mesma constante.
-DEFERRED_OBSERVER = 'cerebro-vigia'
-DEFERRED_PILOT_DESTINATIONS = frozenset((
+# lista nunca aparece, nem como contagem). A lista é a do `overdue` mais trade-estatistico-exec
+# (DECISAO-COORDENADOR-HEALTH-FAILED-20261119-2319.txt). `health --deferred` e `health --failed`
+# usam a mesma constante PILOT_DESTINATIONS; os nomes DEFERRED_ e FAILED_ são apelidos dela.
+PILOT_OBSERVER = 'cerebro-vigia'
+PILOT_DESTINATIONS = frozenset((
     'coordenador', 'cerebro-exec', 'lastro-rust-exec', 'nixofiscal-exec',
     'khr-dre-exec', 'acervo-exec', 'agf-renda-exec', 'herdr-mesh-tools-exec',
-    'trading-exec', 'mfc-exec',
+    'trading-exec', 'mfc-exec', 'trade-estatistico-exec',
 ))
+DEFERRED_OBSERVER = PILOT_OBSERVER
+DEFERRED_PILOT_DESTINATIONS = PILOT_DESTINATIONS
+
+# health --failed: entregas que terminaram em failed por destino, só metadados (id, hora,
+# código curto do motivo). Só leitura, mesma visibilidade do --deferred.
+FAILED_OBSERVER = PILOT_OBSERVER
+FAILED_PILOT_DESTINATIONS = PILOT_DESTINATIONS
 
 
 def body(args):
@@ -59,6 +67,12 @@ def execute(args, db, runtime):
         if args.deferred:
             # Counts and ages only; needs a proven caller, unlike plain health.
             result['deferred'] = db.deferred_summary(runtime.caller(), DEFERRED_OBSERVER, DEFERRED_PILOT_DESTINATIONS)
+        if getattr(args, 'since', None) is not None and not getattr(args, 'failed', False):
+            raise MessageError('since_requires_failed')
+        if getattr(args, 'failed', False):
+            # Read only; needs a proven caller; no sender, subject, body or key.
+            since = FAILED_WINDOW_SECONDS if getattr(args, 'since', None) is None else args.since
+            result['failed'] = db.failed_summary(runtime.caller(), FAILED_OBSERVER, FAILED_PILOT_DESTINATIONS, since=since)
         return result
     caller = runtime.caller()
     if args.command == 'send':
@@ -120,6 +134,10 @@ def main(argv=None):
     health = commands.add_parser('health', help='supervisor health; no message bodies')
     health.add_argument('--deferred', action='store_true',
                         help='add deferred deliveries per destination (count and oldest age); needs a proven caller; the observer sees pilot destinations only')
+    health.add_argument('--failed', action='store_true',
+                        help='add failed deliveries per destination (count, id, time, short reason); read only; needs a proven caller; the observer sees pilot destinations only')
+    health.add_argument('--since', type=int, default=None, metavar='SECONDS',
+                        help='with --failed: window in seconds (default 7 days); at most 50 entries per destination')
     args = parser.parse_args(argv)
     try:
         if args.socket:

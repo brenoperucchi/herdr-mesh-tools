@@ -4,6 +4,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import sqlite3
 import stat
 import time
@@ -48,6 +49,18 @@ def positive(value):
 # diálogo por horas, e ao vencer o remetente também é avisado (worker.monitor).
 REQUEST_SEND_TIMEOUT = 900
 NOTICE_SEND_TIMEOUT = 24 * 3600
+
+
+# health --failed: janela padrão de 7 dias e no máximo 50 entradas por destino.
+FAILED_WINDOW_SECONDS = 7 * 24 * 3600
+FAILED_LIST_LIMIT = 50
+FAILED_MAX_WINDOW_SECONDS = 10 * 365 * 24 * 3600
+
+
+def short_reason(reason):
+    """Reason code only (text before ':'), and only if it looks like a code; free text becomes 'other'."""
+    code = str(reason or '').split(':', 1)[0].strip()
+    return code if re.fullmatch(r'[a-z0-9_]{1,64}', code) else 'other'
 
 
 def human_duration(seconds):
@@ -262,6 +275,42 @@ class Ledger:
         result = [dict(destination=r['name'], deferred=r['n'], oldest_age_seconds=max(0, int(now - r['oldest'])))
                   for r in rows if r['name'] == viewer['name'] or (viewer['name'] == observer and r['name'] in visible)]
         return sorted(result, key=lambda r: (-r['oldest_age_seconds'], r['destination']))
+
+    def failed_summary(self, viewer, observer, visible, *, since=FAILED_WINDOW_SECONDS, limit=FAILED_LIST_LIMIT, now=None):
+        """Per destination: deliveries that ended as failed inside the window, newest first.
+
+        Failure time is the event that ended the delivery (`failed`, or `superseded_by_reply` written by
+        `reply`); `messages.updated` is only the last resort because the reply delivery rewrites it.
+        Metadata only: id, failure time and a short reason code. Never sender, subject, body or
+        key. Same visibility as `deferred_summary`: the observer sees the destinations in
+        `visible` (plus its own), any other proven caller only its own. Read only.
+        """
+        if not isinstance(viewer, dict) or not isinstance(viewer.get('name'), str):
+            raise MessageError('identity_unproven: caller missing')
+        if isinstance(since, bool) or not isinstance(since, int) or not 1 <= since <= FAILED_MAX_WINDOW_SECONDS:
+            raise MessageError('invalid_since: seconds between 1 and ten years required')
+        now = time.time() if now is None else now
+        names = {viewer['name']} | (set(visible) if viewer['name'] == observer else set())
+        marks = ','.join('?' * len(names))
+        rows = self.db.execute(f"""SELECT name, id, failed_at, reason, total FROM (
+            SELECT name, id, failed_at, reason,
+                   ROW_NUMBER() OVER (PARTITION BY name ORDER BY failed_at DESC, id) AS position,
+                   COUNT(*) OVER (PARTITION BY name) AS total
+            FROM (SELECT json_extract(m.destination,'$.name') AS name, m.id, m.reason,
+                         COALESCE((SELECT MAX(e.time) FROM events e WHERE e.message_id=m.id
+                                       AND e.event IN ('failed','superseded_by_reply')),
+                                  m.updated) AS failed_at
+                  FROM messages m WHERE m.transport='failed')
+            WHERE name IN ({marks}) AND failed_at >= ?)
+            WHERE position <= ? ORDER BY name, position""", (*sorted(names), now - since, limit)).fetchall()
+        by_name = {}
+        for r in rows:
+            entry = by_name.setdefault(r['name'], dict(destination=r['name'], failed=r['total'], entries=[]))
+            entry['entries'].append(dict(id=r['id'], failed_at=r['failed_at'], reason=short_reason(r['reason'])))
+        result = list(by_name.values())
+        for entry in result:
+            entry['truncated'] = entry['failed'] > len(entry['entries'])
+        return sorted(result, key=lambda e: (-e['entries'][0]['failed_at'], e['destination']))
 
     def delivery_batch(self, limit=50):
         """Oldest first within each destination, so a long queue is never delivered out of order.
