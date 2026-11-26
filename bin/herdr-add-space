@@ -90,6 +90,25 @@ def existing_labels(source):
     return labels
 
 
+def role_options(slug, supervisor_kind, global_reference):
+    """Declarations only; neither option authorizes starting an agent."""
+    if type(global_reference) is not bool:
+        raise ValueError('referência global inválida')
+    if supervisor_kind is not None and not global_reference:
+        raise ValueError('supervisor requer referência ao coordenador global')
+    result = {}
+    if supervisor_kind is not None:
+        name = f'{slug}-sup'
+        if (not re.fullmatch(r'[a-z][a-z0-9_-]{0,31}', name)
+                or not isinstance(supervisor_kind, str)
+                or not re.fullmatch(r'[a-z][a-z0-9_-]{0,31}', supervisor_kind)):
+            raise ValueError('nome ou kind do supervisor inválido')
+        result['supervisor'] = {'name': name, 'kind': supervisor_kind}
+    if global_reference:
+        result['global_coordinator'] = 'coordenador'
+    return result
+
+
 def render_entry(label, cwd, slug, exec_kind, scout_kind, note, lean=False,
                  *, options=None, additional_repositories=None):
     """The tuple as it will read in the file, comment first."""
@@ -221,45 +240,6 @@ def _hargv(*args):
     """
     sess = os.environ.get("HERDR_SESSION")
     return ["herdr", *(["--session", sess] if sess else []), *args]
-
-
-def ensure_openboard(label):
-    """Tab `OpenBoard` com o board do plugin herdr-tsk.
-
-    NAO e' um agent. Escrito assim depois de eu criar, duas vezes, um pane
-    com Claude chamado `<slug>-onboard` -- "onboard" aqui sempre foi a acao
-    `open-board` do plugin de tarefas, que e' um pane de plugin sem agent
-    nenhum (`agent_status: unknown`). Convencao confirmada nos 13 workspaces
-    que ja tinham: um pane de label `tsk`, sozinho numa tab chamada
-    `OpenBoard`.
-    """
-    ws = workspace_id_por_label(label)
-    if not ws:
-        print(f"herdr-add-space: aviso: workspace de '{label}' nao encontrado; OpenBoard nao aberto")
-        return
-    panes = subprocess.run(_hargv("pane", "list"), capture_output=True, text=True)
-    for linha in panes.stdout.splitlines():
-        try:
-            dados = json.loads(linha)
-        except ValueError:
-            continue
-        for pane in dados.get("result", {}).get("panes", []):
-            if pane.get("label") == "tsk" and str(pane.get("pane_id", "")).startswith(ws + ":"):
-                print(f"herdr-add-space: OpenBoard ja existe em {pane['pane_id']}, pulando")
-                return
-    aberto = subprocess.run(
-        _hargv("plugin", "pane", "open", "--plugin", "herdr-tsk",
-               "--entrypoint", "board", "--placement", "tab", "--workspace", ws),
-        capture_output=True, text=True)
-    try:
-        tab = json.loads(aberto.stdout)["result"]["plugin_pane"]["pane"]["tab_id"]
-    except (ValueError, KeyError):
-        print(f"herdr-add-space: aviso: nao abri o board do tsk "
-              f"({aberto.stderr.strip() or aberto.stdout.strip()})")
-        return
-    subprocess.run(_hargv("tab", "rename", tab, "OpenBoard"),
-                   capture_output=True, text=True)
-    print(f"herdr-add-space: tab OpenBoard em {tab} (board do tsk)")
 
 
 def workspace_id_por_label(label):
@@ -471,8 +451,7 @@ def main():
     ap.add_argument("--lean", action="store_true",
                     help="space enxuto: so o exec sobe; revisores e scout ficam declarados "
                          "na tabela e sobem sob demanda (dispatchers). Poupa memoria.")
-    ap.add_argument("--no-openboard", action="store_true",
-                    help="nao abre a tab OpenBoard com o board do tsk")
+    ap.add_argument("--no-openboard", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--no-git", action="store_true",
                     help="nao roda `git init` num cwd que ainda nao e' repo")
     ap.add_argument("--no-board", action="store_true",
@@ -490,6 +469,10 @@ def main():
                     help="repositório adicional declarado para este space (repetível)")
     ap.add_argument("--exec-kind", default="claude")
     ap.add_argument("--scout-kind", default="codex")
+    ap.add_argument("--supervisor-kind", default=None,
+                    help="declara supervisor opcional e sua preferência de kind; não o inicia")
+    ap.add_argument("--global-coordinator", action="store_true",
+                    help="declara referência ao coordenador global; não o inicia")
     ap.add_argument("--dry-run", action="store_true",
                     help="mostra a entrada e o dry-run do bootstrap, sem escrever nada")
     args = ap.parse_args()
@@ -503,6 +486,11 @@ def main():
         die(f"diretorio nao existe: {cwd}  (o bootstrap nao cria pastas)")
 
     slug = args.slug or label.lower()
+    try:
+        role_config = role_options(slug, args.supervisor_kind,
+                                   args.global_coordinator or args.supervisor_kind is not None)
+    except ValueError as exc:
+        die(str(exc))
 
     # Inventario e' obrigatorio: falha ANTES de escrever qualquer coisa.
     cats = categorias_validas()
@@ -554,7 +542,7 @@ def main():
             additional=roots[1:]
         except RuntimeError as exc:die(str(exc))
     entry = render_entry(label, cwd, slug, args.exec_kind, scout_kind, args.note, lean=args.lean,
-                         additional_repositories=additional)
+                         options=role_config, additional_repositories=additional)
     print("herdr-add-space: entrada a inserir\n", flush=True)
     print(entry, flush=True)
 
@@ -649,8 +637,6 @@ def main():
 
     if not args.no_git:
         ensure_git(cwd)
-    if not args.no_openboard:
-        ensure_openboard(label)
     if not args.no_board:
         ensure_board(cwd)
 

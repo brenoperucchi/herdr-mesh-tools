@@ -23,6 +23,7 @@ import uuid
 from contextlib import contextmanager, nullcontext, ExitStack
 from types import SimpleNamespace
 from datetime import datetime, timezone
+from pathlib import Path
 
 # Modulo irmao: garante a pasta bin no caminho de busca mesmo quando este arquivo e' carregado
 # por outro lugar que nao um script de bin/ (teste isolado, importlib).
@@ -31,6 +32,8 @@ if _AQUI not in sys.path:
     sys.path.insert(0, _AQUI)
 from _herdr_codex_status import inferir_idle  # noqa: E402
 import _herdr_review_groups as review_groups
+from _herdr_physical_lock import physical_lock, physical_path
+from _herdr_message_ledger import MessageError
 
 # Consultas seguidas (uma a cada ~2s) com artefato pronto E tela ociosa para um
 # Codex assentar sem o idle/done do Herdr. Ver o laco de espera de dispatch.
@@ -921,6 +924,19 @@ texto e informe a pendência, sem loop bloqueante. Depois de queued/reply_record
 incerto, não faça fallback manual nem repita; consulte status. A entrega acompanhada só é operacional
 após ativação aprovada por Breno. Mensagens sem ID seguem o legado, sem acompanhamento retroativo.
 herdr-ask/herdr-review mantêm seus próprios contratos de artefatos e cegueira.
+
+Entregas ao coordenador global (`coordenador`) são exceção às instruções legadas acima:
+use sempre a fila durável `herdr-message send coordenador --notice --subject <assunto>
+--file <arquivo-absoluto> --key <chave-estável>`. Nesta fase, o remetente Codex em modo compartilhado
+usa --notice, sem obrigação de resposta. Kind Codex sozinho não prova modo compartilhado. Isso não dispensa prova de caller:
+identity_unproven continua sendo recusa antes da gravação, inclusive com --notice.
+Não faça can-send do destino como condição para enfileirar: o worker guarda a entrega.
+queued confirma persistência, não recebimento ou leitura. Falha ou resultado incerto
+não autoriza retry cego nem fallback direto, mesmo com can-send 0. Preserve o texto
+e a evidência da tentativa e deixe a pendência visível ao Breno; sem declarar entregue.
+Reply-Command de pedido existente mantém o contrato original, sem trocar reply por notice.
+A fila para o coordenador não substitui herdr-ask/herdr-review, hidratação ou transporte
+interno do worker; não crie outro scanner, serviço ou encaminhamento automático.
 """
 
 
@@ -959,9 +975,37 @@ def role_reinforcement_prompt(name, slug, cwd, siblings, lean=False, coordinator
         prompt += SCOUT_ROLE_NOTE.format(name=name, exec_name=exec_name)
     prompt += HEADLESS_REVIEWER_NOTE.format(slug=slug, coordinator_name=owner)
     prompt += AGENT_REPLY_NOTE
+    prompt += "\n" + MOTOR_RULES_POINTER + "\n"
     if lean_exec:
         prompt += LEAN_EXEC_NOTE.format(slug=slug)
     return prompt
+
+
+# Regra motriz de desenvolvimento (pedido do Breno, 2026-11-23). O texto da regra mora
+# so no arquivo abaixo; o reforco de papel carrega apenas o ponteiro curto, por custo de
+# contexto. Constante unica: trocar o caminho aqui muda todos os caminhos de entrega
+# (reforco de papel, swap, restart). Caminho definido pelo cerebro-exec (2026-11-23).
+MOTOR_RULES_PATH = "/home/brenoperucchi/cerebro/agentes/regras-motrizes-desenvolvimento.md"
+MOTOR_RULES_POINTER = (
+    f"Regra motriz mandatória: leia agora {MOTOR_RULES_PATH} e siga; semântica de\n"
+    "desenvolvimento sempre em inglês; a URL é sempre o estado da página\n"
+    "(reproduzível em outra instância do navegador); não negociável, qualquer stack."
+)
+
+
+def deliver_motor_rules_pointer(name, *, quiet_timeout_s=90):
+    """Manda SOMENTE o ponteiro curto da regra motriz a um agent recem-religado.
+
+    Usado onde o reinicio reaproveita a sessao (`resume`) e o reforco de papel nao e
+    reenviado. Passa pela guarda de envio (`api` -> herdr-can-send) e nunca levanta:
+    o reinicio ja foi feito e nao pode virar falha por causa do ponteiro.
+    Devolve (enviado, detalhe)."""
+    try:
+        wait_quiescent(name, timeout_s=quiet_timeout_s)
+        api("agent", "prompt", name, MOTOR_RULES_POINTER)
+        return True, None
+    except Exception as exc:  # noqa: BLE001
+        return False, str(exc)[:300]
 
 
 EXEC_HYDRATION_MARKER = "HERDR_EXEC_POLICY_ESCALATION_2026_09_14"
@@ -1204,6 +1248,11 @@ def _log_compose_block(pane_id, compose, motivo):
         pass
 
 
+_CLAUDE_INTERRUPTED_HISTORY = re.compile(
+    r"^\s*⎿\s+Interrupted · What should Claude do instead\?\s*$",
+)
+
+
 # Claude Code selection form (AskUserQuestion and similar): the option cursor row
 # starts with the same "❯" glyph as the compose box, so it was read as a human
 # draft ("1. A", exit 1). Herdr itself reports the agent as `blocked` with rule
@@ -1293,12 +1342,19 @@ def _without_selector_rows(text):
 
 
 def _pending_marker(text):
-    lowered = "\n".join(text.splitlines()[-8:]).lower()
+    # The exact Claude tool-result row is historical interruption output,
+    # not a modal. Other occurrences remain blocking, including a second
+    # instance on another line or any extra text on the same line.
+    tail = text.splitlines()[-8:]
     for marker in _PENDING_MARKERS:
-        if marker in lowered:
+        for line in tail:
+            if marker not in line.lower():
+                continue
+            if (marker == "what should claude do instead"
+                    and _CLAUDE_INTERRUPTED_HISTORY.fullmatch(line)):
+                continue
             return marker
     return None
-
 
 _SHELL_NAMES = frozenset({"bash", "zsh", "fish", "sh", "dash", "ksh", "nu"})
 _SHELL_TAIL_RE = re.compile(r"\[ble: exit \d+\]|: command not found\b|: comando não encontrado\b", re.IGNORECASE)
@@ -1442,12 +1498,18 @@ def pane_looks_busy_with_human_input(pane_id, lines=12, *, check_composition=Tru
             _log_compose_block(pane_id, compose, motivo)
             return True, (f"caixa de composição parece ter texto não enviado: {compose[:80]!r} "
                           f"[diag: {motivo[:170]}]")
+    # A headless caller normally ignores composition, but the old marker
+    # happened to block any nonempty selection following this row. Preserve
+    # that conservative result: it may be an option in a different dialog.
+    if (not check_composition and compose
+            and any(_CLAUDE_INTERRUPTED_HISTORY.fullmatch(line)
+                    for line in text.splitlines()[-8:])):
+        return True, "entrada não vazia após interrupção; estado ambíguo"
     # Diálogos ficam no fim do buffer; restringir a janela evita que uma
     # palavra como "interrupted" de uma resposta antiga arme o guard.
-    lowered = "\n".join(text.splitlines()[-8:]).lower()
-    for marker in _PENDING_MARKERS:
-        if marker in lowered:
-            return True, f"pane mostra diálogo/pergunta pendente (marcador: {marker!r})"
+    marker = _pending_marker(text)
+    if marker:
+        return True, f"pane mostra diálogo/pergunta pendente (marcador: {marker!r})"
     return False, None
 
 
@@ -1629,7 +1691,20 @@ def _dispatch_submission_locks(expected_agents):
                         )
                     time.sleep(0.2)
             descriptors.append(fd)
-        yield
+        panes = set()
+        for expected in expected_agents.values():
+            pane = expected.get('pane_id') if isinstance(expected, dict) else None
+            if pane is None: continue  # not-yet-created bootstrap recipient
+            if not isinstance(pane, str) or not pane:
+                raise DispatchLockBusyError('pane', 'identidade de pane inválida para reserva')
+            panes.add(pane)
+        with ExitStack() as physical_stack:
+            for pane in sorted(panes, key=lambda value: str(physical_path(Path(lock_dir), value))):
+                try:
+                    physical_stack.enter_context(physical_lock(Path(lock_dir), pane))
+                except MessageError as exc:
+                    raise DispatchLockBusyError(pane, str(exc)) from exc
+            yield
     finally:
         for fd in reversed(descriptors):
             try:

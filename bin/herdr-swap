@@ -419,7 +419,7 @@ def _runtime_start_args(kind, profile, *, explicit=False):
 
 
 def _handoff_prompt(path, historico=""):
-    return RESUME_PROMPT.format(path=path, historico=historico) + (
+    return RESUME_PROMPT.format(path=path, historico=historico) + "\n\n" + core.MOTOR_RULES_POINTER + (
         "\n\nDepois de ler e entender o handoff, responda exatamente "
         "HERDR_HANDOFF_READ_OK. Não faça alterações nem execute tarefas nesta "
         "confirmação."

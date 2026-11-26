@@ -8,14 +8,16 @@ import stat
 import shlex
 import tempfile
 import subprocess
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 
 import _herdr_dispatch as core
 from _herdr_message_ledger import MessageError, REQUEST_SEND_TIMEOUT, encode, endpoint, human_duration, same_endpoint
+from _herdr_physical_lock import physical_lock
 
 CONTEXT_KEYS = {'HERDR_ENV', 'HERDR_PANE_ID', 'HERDR_SOCKET_PATH', 'HERDR_CONFIG_PATH',
                 'HERDR_WORKSPACE_ID', 'HERDR_TAB_ID'}
 SAFE_REFUSALS = {'empty_agent_prompt', 'agent_blocked', 'agent_not_ready', 'agent_not_found'}
+PROC_ROOT = Path('/proc')
 
 
 def ancestors():
@@ -34,6 +36,79 @@ def ancestors():
             return result
         pid = parent
     raise MessageError('identity_unproven: process ancestry too deep')
+
+
+def process_observation(pid):
+    """Bounded kernel observation; no environment or caller-supplied identity."""
+    directory = PROC_ROOT / str(pid)
+    try:
+        if directory.stat().st_uid != os.getuid():
+            raise MessageError('identity_unproven: foreign process owner')
+        before = (directory / 'stat').read_text()
+        fields = before[before.rfind(')') + 2:].split()
+        with (directory / 'cmdline').open('rb') as stream:
+            raw = stream.read(65537)
+        if len(raw) > 65536 or not raw:
+            raise MessageError('identity_unproven: process command unavailable')
+        observed = dict(start=fields[19], ppid=int(fields[1]),
+                        exe=os.readlink(directory / 'exe'),
+                        argv=[v.decode('utf-8') for v in raw.split(b'\0') if v])
+        after = (directory / 'stat').read_text()
+        again = after[after.rfind(')') + 2:].split()
+        if (observed['start'], observed['ppid']) != (again[19], int(again[1])):
+            raise MessageError('identity_unproven: process changed')
+        return observed
+    except (OSError, ValueError, IndexError, UnicodeError) as exc:
+        raise MessageError('identity_unproven: process observation unavailable') from exc
+
+
+def caller_path(chain, foreground, shell):
+    """An app-server ancestor proves its host, never its requesting client.
+
+    No private-server exception is inferred from flags. Supporting a broker
+    requires a separate verified request-to-client binding.
+    """
+    hits = set(chain).intersection(foreground)
+    if len(hits) != 1:
+        raise MessageError('identity_unproven: ambiguous foreground ancestry')
+    target = next(iter(hits))
+    if target == shell or shell not in chain:
+        raise MessageError('identity_unproven: invalid foreground ownership')
+    observations = {}
+    ordered = list(chain)
+    if ordered.index(target) >= ordered.index(shell):
+        raise MessageError('identity_unproven: invalid process order')
+    for i, pid in enumerate(ordered):
+        observed = process_observation(pid)
+        if observed['start'] != chain[pid]:
+            raise MessageError('identity_unproven: process identity changed')
+        if i + 1 < len(ordered) and observed['ppid'] != ordered[i + 1]:
+            raise MessageError('identity_unproven: process ancestry changed')
+        executable = observed['exe'].removesuffix(' (deleted)')
+        native_codex = Path(executable).name in ('codex', 'codex.exe')
+        if ('/app-server-daemon/' in executable or
+                (native_codex and ('app-server' in observed['argv'][1:] or
+                                   '--managed-daemon' in observed['argv'][1:]))):
+            raise MessageError('identity_unproven: brokered_execution_requires_client_binding')
+        observations[pid] = observed
+        if pid == target:
+            if observed['ppid'] != shell:
+                raise MessageError('identity_unproven: indirect_foreground_ancestry')
+        if pid == shell:
+            return observations
+    raise MessageError('identity_unproven: foreground not observed')
+
+
+def unique_caller_session(candidate, agents):
+    for info in agents:
+        if not isinstance(info, dict) or not isinstance(info.get('pane_id'), str) or not info['pane_id']:
+            raise MessageError('identity_unproven: invalid agent observation')
+        if info['pane_id'] == candidate['pane_id']:
+            continue
+        session = info.get('agent_session')
+        if (isinstance(session, dict) and info.get('agent') == candidate['agent'] and
+                {k: session.get(k) for k in ('kind', 'source', 'value')} == candidate['agent_session']):
+            raise MessageError('identity_unproven: session_claimed_by_multiple_panes')
 
 
 def local_context():
@@ -123,33 +198,53 @@ class Runtime:
     def caller(self):
         chain = ancestors()
         matches = []
+        refusals = []
         agents = self.read('agent', 'list').get('agents')
         if not isinstance(agents, list):
             raise MessageError('identity_unproven: invalid agent list')
         for info in agents:
-            if not isinstance(info, dict) or not info.get('pane_id'):
-                continue
+            if not isinstance(info, dict) or not isinstance(info.get('pane_id'), str) or not info['pane_id']:
+                raise MessageError('identity_unproven: invalid agent observation')
             try:
                 proc = self.read('pane', 'process-info', '--pane', info['pane_id']).get('process_info')
-                if not isinstance(proc, dict) or not isinstance(proc.get('foreground_processes', []), list):
+                if not isinstance(proc, dict) or not isinstance(proc.get('foreground_processes'), list):
                     raise MessageError('identity_unproven: malformed process info')
-                processes = proc.get('foreground_processes', [])
-                if not all(isinstance(p, dict) and isinstance(p.get('pid'), int) for p in processes):
+                if type(proc.get('shell_pid')) is not int or proc['shell_pid'] <= 0:
+                    raise MessageError('identity_unproven: shell not observed')
+                processes = proc['foreground_processes']
+                if not all(isinstance(p, dict) and type(p.get('pid')) is int and p['pid'] > 0 for p in processes):
                     raise MessageError('identity_unproven: malformed foreground processes')
                 foreground = {p['pid'] for p in processes}
                 if proc.get('shell_pid') not in chain or not foreground.intersection(chain):
                     continue
+                path = caller_path(chain, foreground, proc['shell_pid'])
                 observed = self.get(info['pane_id'])
                 if not same_endpoint(info, observed):
                     raise MessageError('identity_unproven: caller changed')
-                matches.append(observed)
-            except MessageError:
-                # A failed lookup for an unrelated pane cannot grant caller identity.
+                unique_caller_session(endpoint(observed), agents)
+                matches.append((observed, path, proc))
+            except MessageError as exc:
+                # Only a valid observation can prove a pane unrelated. Failed
+                # reads/forms must not manufacture uniqueness of another match.
+                refusals.append(exc)
                 continue
         after = ancestors()
+        if refusals:
+            raise refusals[0]
         if chain != after or len(matches) != 1:
             raise MessageError('identity_unproven: caller missing, changed or ambiguous')
-        return endpoint(matches[0])
+        observed, path, proc = matches[0]
+        final_agents = self.read('agent', 'list').get('agents')
+        if not isinstance(final_agents, list):
+            raise MessageError('identity_unproven: invalid agent list')
+        unique_caller_session(endpoint(observed), final_agents)
+        final = self.get(observed['pane_id'])
+        final_proc = self.read('pane', 'process-info', '--pane', observed['pane_id']).get('process_info')
+        if not same_endpoint(observed, final) or final_proc != proc:
+            raise MessageError('identity_unproven: caller endpoint changed')
+        if any(process_observation(pid) != value for pid, value in path.items()) or ancestors() != chain:
+            raise MessageError('identity_unproven: process context changed')
+        return endpoint(final)
 
     def guard(self, info):
         guard = Path(__file__).resolve().with_name('herdr-can-send')
@@ -170,10 +265,28 @@ class Runtime:
     @contextmanager
     def reservation(self, info):
         # Same per-agent file as review/ask; do not wait holding a foreground shell.
+        if not isinstance(info.get('pane_id'), str) or not info['pane_id']:
+            raise MessageError('identity_unproven: pane missing')
         directory = Path(tempfile.gettempdir()) / 'herdr-dispatch-locks'
-        directory.mkdir(mode=0o700, exist_ok=True)
+        try:
+            directory.mkdir(mode=0o700, exist_ok=True)
+            st = directory.lstat()
+        except OSError as exc:
+            raise MessageError('reservation_unavailable') from exc
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+            raise MessageError('unsafe_reservation_directory')
         key = core._lock_component(info['workspace_id']) + '-' + core._lock_component(info['name'])
-        with file_lock(directory / (key + '.lock')):
+        stack = ExitStack()
+        try:
+            stack.enter_context(file_lock(directory / (key + '.lock')))
+            stack.enter_context(physical_lock(directory, info['pane_id']))
+        except OSError as exc:
+            stack.close()
+            raise MessageError('reservation_unavailable') from exc
+        except BaseException:
+            stack.close()
+            raise
+        with stack:
             yield
 
     def effective(self, info):

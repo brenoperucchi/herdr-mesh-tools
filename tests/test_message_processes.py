@@ -56,6 +56,12 @@ class Fake(runtime.Runtime):
   name='a' if pane.endswith('pa') else 'b'
   c=json.load(open(os.environ['TEST_CONTROL']))
   return dict(name=name,agent='codex',pane_id='w1:p'+name,workspace_id='w1',terminal_id='term-'+name,cwd='/tmp/project',agent_session=dict(kind='id',source='herdr:codex',value='session-'+name),agent_status='working' if name=='a' and c['busy'] else 'idle')
+ def read(self,*args):
+  if args==('agent','list'):
+   return {'agents':[self.get('w1:pa'),self.get('w1:pb')]}
+  if args[:2]==('pane','process-info'):
+   return {'process_info':{'foreground_processes':[]}}
+  raise AssertionError('unexpected read: '+repr(args))
  def guard(self,info):
   return (info['agent_status']=='idle', 'origin_busy' if info['agent_status']=='working' else None)
  @contextlib.contextmanager

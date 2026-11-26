@@ -225,7 +225,7 @@ def test_real_registry_shape_is_readable_without_importing_it(tmp_path, monkeypa
     monkeypatch.delenv('HERDR_MFC_CWD', raising=False)
     refused = []
     result = trust.registered_directories(Path(trust.__file__).with_name('herdr-bootstrap'), tmp_path, refused)
-    assert len(result) > 10 and str(tmp_path / 'Devs/mfc') in result and not refused
+    assert len(result) > 10 and str(tmp_path / 'Devs/miqueias/MFC') in result and not refused
 
 
 def test_explicit_untrusted_is_reported_and_never_overridden(store, monkeypatch, capsys):

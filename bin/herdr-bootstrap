@@ -50,16 +50,19 @@ DRY = "--dry-run" in sys.argv
 # 2026-10-04 (Breno): rev-1 Codex gpt-6.1-sol de xhigh para LOW: "esta muito lento".
 # O rev-2 (Claude xhigh) e o override por space nao mudam.
 # 2026-10-15 (Breno): rev-1 Codex gpt-6.1-sol de LOW para HIGH.
-REV_EFFORT = ["--model", "gpt-6.1-sol", "-c", "model_reasoning_effort=high"]
+# 2026-11-22 (pedido do Breno, so agents novos): rev-1 Codex gpt-6.2-sol xhigh.
+REV_EFFORT = ["--model", "gpt-6.2-sol", "-c", "model_reasoning_effort=xhigh"]
 
 # Matriz normativa: a seleção de um papel depende somente do modelo. O
 # reasoning_effort continua explícito quando a CLI é iniciada, mas não cria
 # uma variante de perfil nem autoriza promoção para outro modelo.
 ALLOWED_MODELS_BY_ROLE = {
-    "rev-1": ("gpt-5.6-luna", "gpt-6-astra", "gpt-6-sol", "claude-opus-5-5", "gpt-6.1-sol"),
+    "rev-1": ("gpt-5.6-luna", "gpt-6-astra", "gpt-6-sol", "claude-opus-5-5", "gpt-6.1-sol", "gpt-6.2-sol"),
     "rev-2": ("opus-5", "claude-opus-5-5", "gpt-6-sol", "gpt-6.1-sol"),
-    "scout": ("gpt-6-astra", "fable-5", "opus-5", "gpt-6-sol", "claude-opus-5-5", "gpt-6.1-sol"),
-    "exec": (core.SONNET_LATEST, "opus-5", "gpt-5.6-luna", "claude-opus-5-5", "gpt-6-sol", "gpt-6.1-sol"),
+    "scout": ("gpt-6-astra", "fable-5", "opus-5", "gpt-6-sol", "claude-opus-5-5", "gpt-6.1-sol", "gpt-6.2-astra"),
+    # claude-fable-5-2 incluído em 2026-11-17: mfc-exec roda Fable há quase uma semana
+    # (desde 2026-11-11 23:36, confirmado pela transcrição da sessão); não é acidente a reverter.
+    "exec": (core.SONNET_LATEST, "opus-5", "gpt-5.6-luna", "claude-opus-5-5", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol", "claude-fable-5-2"),
 }
 
 # Achado 2026-09-09 (consulta herdr-8, os dois revisores + pesquisa de preco):
@@ -87,7 +90,12 @@ EXEC_ARGS_SONNET_HIGH = ["--model", core.SONNET_LATEST, "--effort", "high"]
 # arquivo de policy ficou pra tras: por ~1h o bootstrap teria recriado os cinco
 # em Claude/Sonnet, desfazendo a migracao em silencio. Quem trocar um exec
 # adiante tem que mexer AQUI tambem, senao o proximo bootstrap reverte.
-EXEC_ARGS_CODEX = ["--model", "gpt-6.1-sol", "-c", "model_reasoning_effort=medium"]
+# 2026-11-22 (pedido do Breno, so agents novos): exec Codex gpt-6.2-sol medium.
+EXEC_ARGS_CODEX = ["--model", "gpt-6.2-sol", "-c", "model_reasoning_effort=medium"]
+
+# Perfil do mfc-exec, criado em 2026-11-17: reflete o real, confirmado em
+# herdr agent get; mudar só por pedido do Breno.
+EXEC_ARGS_FABLE = ["--model", "claude-fable-5-2", "--effort", "medium"]
 
 # scout: Astra @ max (decisao do usuario 2026-09-10, revisando o Terra que
 # tinha sido escolhido no dia anterior). E' a combinacao mais cara do catalogo
@@ -96,15 +104,16 @@ EXEC_ARGS_CODEX = ["--model", "gpt-6.1-sol", "-c", "model_reasoning_effort=mediu
 # pesada e nao so busca. Fica registrado o custo pra que a decisao seja
 # revisitavel, nao para contesta-la.
 # Matriz de 2026-09-29 (pedido do Breno), por papel e familia:
-#   exec   claude sonnet-5.5 low  | codex gpt-6.1-sol medium   (exec Claude em Sonnet 5.5 desde 2026-10-06)
-#   rev-1  claude opus-5.5 medium | codex gpt-6.1-sol low   (rev-1 Codex em low desde 2026-10-04)
+#   exec   claude sonnet-5.5 low  | codex gpt-6.2-sol medium   (exec Claude em Sonnet 5.5 desde 2026-10-06; Codex 6.2-sol desde 2026-11-22)
+#   rev-1  claude opus-5.5 medium | codex gpt-6.2-sol xhigh   (rev-1 Codex em 6.2-sol xhigh desde 2026-11-22, pedido do Breno)
 #   rev-2  claude opus-5.5 high   | codex gpt-6.1-sol xhigh   (rev-2 Claude em high desde 2026-10-06)
-#   scout  claude opus-5.5 xhigh  | codex gpt-6.1-sol xhigh
+#   scout  claude opus-5.5 xhigh  | codex gpt-6.2-astra medium   (scout Codex desde 2026-11-22, pedido do Breno)
 # rev-1 hoje e' sempre codex (build_rev_agents); REV1_ARGS_CLAUDE fica
 # declarado para quando um space pedir rev-1 Claude.
 # 2026-09-29: Astra substituido por gpt-6.1-sol high (pedido do Breno).
 # 2026-10-06 (Breno): scout em XHIGH (era high no Codex e max no Claude).
-SCOUT_ARGS = ["--model", "gpt-6.1-sol", "-c", "model_reasoning_effort=xhigh"]
+# 2026-11-22 (pedido do Breno, so agents novos): scout Codex gpt-6.2-astra medium.
+SCOUT_ARGS = ["--model", "gpt-6.2-astra", "-c", "model_reasoning_effort=medium"]
 SCOUT_ARGS_CLAUDE = ["--model", "claude-opus-5-5", "--effort", "xhigh"]
 # rev-1 quando for Claude: MEDIUM (2026-10-06); o rev-1 Codex (o comum) segue em low.
 REV1_ARGS_CLAUDE = ["--model", "claude-opus-5-5", "--effort", "medium"]
@@ -132,6 +141,9 @@ REV_OVERRIDES = {
     },
 }
 
+# Declaração de papel, não prova de identidade nem instrução para iniciar pane.
+GLOBAL_COORDINATOR = {"name": "coordenador", "hosting_space": "cerebro", "preferred_kind": "claude"}
+
 # label -> (cwd, exec_agent_or_None, scout)
 # scout e' sempre tab PROPRIA no workspace (herdr tab create), nunca mais um
 # pane splitado na tab 1 - achado explicito do usuario (2026-08-29): scout
@@ -149,10 +161,14 @@ REV_OVERRIDES = {
 # Todos os spaces sao ENXUTOS desde 2026-10-04 (lean): so o exec fica ligado; revisores/scout
 # sobem sob demanda (dispatchers) e saem com `herdr-release <slug>`.
 SPACES = [
-    ("omabackup", f"{HOME}/Devs/omabackup", ("omabackup-exec", "codex", EXEC_ARGS_CODEX),
+    # exec trocado pra Claude Sonnet 5.5 low em algum momento anterior; tabela ficou stale
+    # (achado 2026-11-17, herdr agent list + transcript: real=claude, model=claude-sonnet-5-5,
+    # effort=low, igual a EXEC_ARGS). Pedido do coordenador (via herdr-exec) pra alinhar.
+    ("omabackup", f"{HOME}/Devs/omabackup", ("omabackup-exec", "claude", EXEC_ARGS),
         ("omabackup-scout", "codex", SCOUT_ARGS), "omabackup", {"lean": True}),
     # Enxuto desde 2026-10-04 (migracao para o modo lean): so o exec fica ligado.
-    ("MFC", os.environ.get("HERDR_MFC_CWD", f"{HOME}/Devs/mfc"), ("mfc-exec", "codex", EXEC_ARGS_CODEX),
+    # 17/11/2026: reflete o real, confirmado em herdr agent get; mudar só por pedido do Breno.
+    ("MFC", os.environ.get("HERDR_MFC_CWD", f"{HOME}/Devs/miqueias/MFC"), ("mfc-exec", "claude", EXEC_ARGS_FABLE),
         ("mfc-scout", "codex", SCOUT_ARGS), "mfc", {"lean": True}),
     # 2026-10-06: scout DECLARADO. Antes era None (o acervo-scout foi criado a mao em setembro, fora
     # da tabela), entao o dispatcher nao conseguia religa-lo sob demanda e o `herdr release`
@@ -180,8 +196,11 @@ SPACES = [
     # scout continua Codex (nao fez parte daquele swap, confirmado ao vivo).
     # Enxuto desde 2026-10-03 (migracao dos spaces para o modo lean, primeiro space migrado):
     # so o exec fica ligado; rev-1, rev-2 e scout sobem sob demanda e saem com herdr-release.
-    ("guardian", f"{HOME}/Devs/guardian", ("guardian-exec", "claude", EXEC_ARGS),
-        ("guardian-scout", "codex", SCOUT_ARGS), "guardian", {"lean": True}),
+    # Guardian transferido para o cerebro em 2026-11, a pedido do Breno: entrada
+    # comentada (não removida) para que um novo bootstrap, ou herdr-add-space, não
+    # recrie o space "guardian" nem os agents guardian-exec/guardian-scout.
+    # ("guardian", f"{HOME}/Devs/guardian", ("guardian-exec", "claude", EXEC_ARGS),
+    #     ("guardian-scout", "codex", SCOUT_ARGS), "guardian", {"lean": True}),
     # exec trocado pra Claude no mesmo batch-swap de 2026-08-31 (ver
     # claude-bridge acima) - mesma correcao de tabela stale.
     # Workspace e todos os agents foram renomeados de
@@ -204,7 +223,9 @@ SPACES = [
     # sem divergencia (diferente do llm-gateway acima). rev/rev-2/scout com
     # os defaults padrao (REV_EFFORT/rev2_kind claude/scout Codex sem
     # override) - nao foi pedido nada mais caro pra este space.
-    ("llm-bench", f"{HOME}/Devs/llm-bench", ("llm-bench-exec", "codex", EXEC_ARGS_CODEX),
+    # exec trocado pra Claude Sonnet 5.5 low em algum momento anterior; tabela ficou stale
+    # (achado 2026-11-17, mesmo padrao do omabackup acima).
+    ("llm-bench", f"{HOME}/Devs/llm-bench", ("llm-bench-exec", "claude", EXEC_ARGS),
         ("llm-bench-scout", "codex", SCOUT_ARGS), "llm-bench", {"lean": True}),
     # HomeHub: workspace e exec ja existiam na mao (homehub-exec ja com o
     # nome certo, slug=label.lower() sem divergencia). rev/rev-2 com custo
@@ -216,7 +237,9 @@ SPACES = [
     # scout ausente, SCOUT_ARGS e' o perfil de inicializacao correto; limpeza,
     # restauracao ou swap de um pane que ja' existe preserva o perfil observado
     # nele, nunca substitui por estes defaults.
-    ("HomeHub", f"{HOME}/Devs/HomeHub", ("homehub-exec", "codex", EXEC_ARGS_CODEX),
+    # exec trocado pra Claude Sonnet 5.5 low em algum momento anterior; tabela ficou stale
+    # (achado 2026-11-17, mesmo padrao do omabackup acima).
+    ("HomeHub", f"{HOME}/Devs/HomeHub", ("homehub-exec", "claude", EXEC_ARGS),
         ("homehub-scout", "codex", SCOUT_ARGS), "homehub", {"lean": True}),
     # omasession: plugin Omarchy de restauracao de sessao grafica (janelas e
     # workspaces de volta apos reboot/queda). Workspace wS e os 4 agents foram
@@ -225,7 +248,9 @@ SPACES = [
     # age em pane vazio). Layout e kinds no default de todo mundo:
     # exec Claude, rev-1 Codex (REV_EFFORT), rev-2 Claude, scout Codex; nao
     # foi pedido nada mais caro. slug=label, sem divergencia.
-    ("omasession", f"{HOME}/Devs/omasession", ("omasession-exec", "codex", EXEC_ARGS_CODEX),
+    # A tupla do exec tinha ficado stale em codex, contradizendo o comentario acima;
+    # alinhado ao kind/model/effort reais (claude-sonnet-5-5 low = EXEC_ARGS) em 2026-11-17.
+    ("omasession", f"{HOME}/Devs/omasession", ("omasession-exec", "claude", EXEC_ARGS),
         ("omasession-scout", "codex", SCOUT_ARGS), "omasession", {"lean": True}),
     # omaspotlight: fork nosso do io.github.maajix.spotlight
     # (github.com/brenoperucchi/omarchy-spotlight, upstream maajix/omarchy-spotlight).
@@ -250,13 +275,18 @@ SPACES = [
     # com exec e revisores próprios no clone local.
     # Enxuto desde 2026-10-03 (teste do Breno): so o exec fica ligado; rev-1, rev-2 e scout
     # sobem sob demanda pelos dispatchers.
-    ("herdr", f"{HOME}/Devs/GitHub/herdr", ("herdr-exec", "codex", EXEC_ARGS_CODEX),
+    # exec trocado pra Claude Sonnet 5.5 low em algum momento anterior; tabela ficou stale
+    # (achado 2026-11-17, mesmo padrao do omabackup acima — pedido via herdr-exec, dono deste space).
+    ("herdr", f"{HOME}/Devs/GitHub/herdr", ("herdr-exec", "claude", EXEC_ARGS),
         ("herdr-scout", "codex", SCOUT_ARGS), "herdr", {"lean": True}),
     # herdr-mesh-tools: space criado a mao, nunca esteve na tabela. Entrada acrescentada em
     # 2026-10-04 para os dispatchers religarem os revisores sob demanda (modo enxuto); sem
     # ela, `herdr-bootstrap --slug herdr-mesh-tools` falhava e nenhuma revisao subia.
+    # exec trocado pra Claude Sonnet 5 via herdr-swap em 2026-11-17 (pedido do
+    # Breno); perfil explícito aqui para que um bootstrap sem pane-base não
+    # recrie o Codex (mesmo motivo do khr-dre-exec acima).
     ("herdr-mesh-tools", f"{HOME}/Devs/herdr-mesh-tools",
-        ("herdr-mesh-tools-exec", "codex", EXEC_ARGS_CODEX),
+        ("herdr-mesh-tools-exec", "claude", EXEC_ARGS_SONNET_HIGH),
         ("herdr-mesh-tools-scout", "codex", SCOUT_ARGS), "herdr-mesh-tools", {"lean": True}),
     # herdr-simulation: ENCERRADO em 2026-10-03 por decisao do Breno (space fechado por
     # inteiro, nao volta). A pasta ~/Devs/herdr-simulation continua em disco. Entrada
@@ -315,21 +345,68 @@ SPACES = [
     # Space ENXUTO: so o exec.
     # Registrado por herdr-add-space em 2026-10-09.
     # Renomeado de opencode-strata para strata-opencode em 2026-10-09 (Breno; pasta e workspace tambem).
-    ("strata-opencode", f"{HOME}/Devs/strata-opencode", ("strata-opencode-exec", "opencode", ["-m", "llm-gateway/opencode-local/strata-swift-1.5-iq3_xxs"]),
+    # exec trocado pra Claude Sonnet 5.5 low em algum momento anterior (perfil opencode-local do
+    # design original acima não reflete o agent real) — tabela ficou stale, mesmo padrao do
+    # omabackup acima. Alinhado ao kind/model/effort reais em 2026-11-17.
+    ("strata-opencode", f"{HOME}/Devs/strata-opencode", ("strata-opencode-exec", "claude", EXEC_ARGS),
         ("strata-opencode-scout", "codex", SCOUT_ARGS), "strata-opencode", {"lean": True}),
     # cerebro: space do Breno (descricao omitida neste repo publico).
     # Registrado por herdr-add-space em 2026-10-22.
-    ("cerebro", f"{HOME}/cerebro", ("cerebro-exec", "codex", EXEC_ARGS_CODEX),
-        ("cerebro-scout", "codex", SCOUT_ARGS), "cerebro", {"lean": True}),
+    # exec trocado pra Claude Sonnet 5 via herdr-swap em 2026-11-17 (pedido do
+    # Breno); perfil explícito aqui pelo mesmo motivo do khr-dre-exec acima.
+    # vigia (cerebro-vigia): declarado em 2026-11-17 por pedido do coordenador (via
+    # herdr-exec), confirmado na decisão 15:12
+    # (.herdr/DECISAO-COORDENADOR-OPTIONS-VIGIA-HOSPEDAGEM-20261117-1512.txt):
+    # options.vigia NÃO CONCEDE NADA — é só metadado de hospedagem (kind) pra
+    # referência de RE-HOSPEDAGEM MANUAL (`agent start --kind claude --pane`,
+    # sessão interativa própria; nunca fork-session/job de fundo — achado
+    # cerebro-173, caller() exige processo próprio; motivo desta decisão: em
+    # 14:44 o vigia teve de ser recriado assim porque rodava como job de fundo
+    # da sessão do coordenador e não provava a própria identidade). Nenhum
+    # código lê esta chave hoje — nem o bootstrap, que não recria nem monitora
+    # este pane (achado r177/rev-2, P2: se o pane cair, alguém tem que rodar
+    # `agent start` por conta própria; o bootstrap não avisa nem age). Sem
+    # gestão ativa do laço principal (igual ao supervisor nesse ponto), e SEM
+    # a validação de nome/colisão que o supervisor tem em
+    # _herdr_role_catalog.py — achado r174/rev-2, P3.
+    # A ÚNICA autoridade do papel de produtor continua sendo options.analysis_producer
+    # (decisão 13:00, com o validador do Cérebro) — aprovada em e4e280e9/r169-171,
+    # ainda só no candidato .herdr/u10-vigia-targets-20261117-1300/, não aplicada
+    # aqui. Quando a U10 for aplicada ao bootstrap ativo e os dois nomes
+    # divergirem, a adoção PARA (test_vigia_e_analysis_producer_nao_divergem_quando_coexistem,
+    # ver .herdr/u10-vigia-targets-20261117-1300/vigia-key-reconciliation-r174.md).
+    # Pane w1C:p1K hoje, modelo observado claude-opus-5-5 effort medium — igual ao
+    # cerebro-sup nesse ponto também.
+    ("cerebro", f"{HOME}/cerebro", ("cerebro-exec", "claude", EXEC_ARGS_SONNET_HIGH),
+        ("cerebro-scout", "codex", SCOUT_ARGS), "cerebro", {"lean": True, "supervisor": {"name": "cerebro-sup", "kind": "codex"}, "global_coordinator": "coordenador",
+            "vigia": {"name": "cerebro-vigia", "kind": "claude"}}),
     # magicwalls: space do Breno (descricao omitida neste repo publico).
     # Registrado por herdr-add-space em 2026-10-28.
     ("magicwalls", f"{HOME}/Devs/trading/magicwalls", ("magicwalls-exec", "claude", EXEC_ARGS),
         ("magicwalls-scout", "codex", SCOUT_ARGS), "magicwalls", {"lean": True}),
-    # lastro-rust: space do Breno (descricao omitida neste repo publico).
+    # lastro-rust: Runtime MoE em Rust (Granite BF16, experts entre VRAM e
+    # RAM); saiu do strata-opencode em 31/10
     # Registrado por herdr-add-space em 2026-10-31.
     ("lastro-rust", f"{HOME}/Devs/lastro-rust", ("lastro-rust-exec", "claude", EXEC_ARGS),
-        ("lastro-rust-scout", "codex", SCOUT_ARGS), "lastro-rust", {"lean": True}),
-
+        ("lastro-rust-scout", "codex", SCOUT_ARGS), "lastro-rust", {"lean": True, "supervisor": {"name": "lastro-rust-sup", "kind": "codex"}, "global_coordinator": "coordenador"}),
+    # QuantTester: Camada de simulação compilada (Numba): backtest,
+    # walk-forward, otimização e robustez (PBO, DSR, bootstrap).
+    # Ex-simrapido/StressTesting.
+    # Registrado por herdr-add-space em 2026-11-01.
+    ("quant-tester", f"{HOME}/Devs/trading/QuantTester", ("quant-tester-exec", "claude", EXEC_ARGS),
+        ("quant-tester-scout", "codex", SCOUT_ARGS), "quant-tester", {"lean": True}),
+    ("trading", f"{HOME}/Devs/trading/trading-hub", ("trading-exec", "claude", EXEC_ARGS),
+        None, "trading", {"lean": True}),
+    # trade-estatistico: estudo estatístico de trading; código, dados e
+    # transcrições do curso coletados do Mac (192.168.0.119) em 19/11/2026
+    # Registrado por herdr-add-space em 2026-11-19.
+    ("trade-estatistico", f"{HOME}/Devs/trading/trade_estatistico", ("trade-estatistico-exec", "claude", EXEC_ARGS),
+        ("trade-estatistico-scout", "codex", SCOUT_ARGS), "trade-estatistico", {"lean": True}),
+    # magicwallsb3: space magicwallsb3 (cwd wdowin_pairtrading); exec
+    # nomeado magicwallsb3-exec a pedido do Breno em 22/11/2026
+    # Registrado por herdr-add-space em 2026-11-22.
+    ("magicwallsb3", f"{HOME}/Devs/miqueias/wdowin_pairtrading", ("magicwallsb3-exec", "claude", EXEC_ARGS),
+        ("magicwallsb3-scout", "codex", SCOUT_ARGS), "magicwallsb3", {"lean": True}),
 ]
 
 

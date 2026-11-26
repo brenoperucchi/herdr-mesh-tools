@@ -283,3 +283,45 @@ def test_monitor_notifies_proven_missing_recipient_before_deadline(world):
     w.monitor()
     assert db.get(req['id'])['response'] == 'failed'
     assert db.get(req['id'])['reason'] == 'recipient_changed'
+
+
+def test_queued_legacy_request_gets_execution_contract_once_without_body_mutation(world):
+    db, rt, clock, worker = world
+    req = send(db)
+    original = db.get(req['id'])
+    worker.tick();worker.tick()
+    requests = [wire for _, wire in rt.calls if 'Build ryzen9' in wire]
+    assert len(requests) == 1
+    assert '1. Execute' in requests[0] and '3. Registre' in requests[0]
+    assert 'reply_recorded para ' + req['id'] in requests[0]
+    current = db.get(req['id'])
+    for field in ('body','digest','dedup','sender','destination'):
+        assert current[field] == original[field]
+
+
+@pytest.mark.parametrize('outcome',['submitted','unknown'])
+def test_codex_goal_and_request_are_one_submission_never_retried(world,monkeypatch,outcome):
+    import _herdr_message_goal_delivery as admission
+    db,runtime,clock,worker=world
+    monkeypatch.setattr(admission,'read_state',lambda *a:{'status':'clear'})
+    req=db.send(endpoint('a'),endpoint('b'),'task','execute completely','goal-one',now=clock[0])
+    runtime.outcome=(outcome,None)
+    worker.tick();worker.tick()
+    target_calls=[c for c in runtime.calls if c[0]==endpoint('b')['pane_id']]
+    assert len(target_calls)==1
+    assert target_calls[0][1].startswith('/goal ')
+    assert 'execute completely' in runtime.calls[0][1]
+    assert 'reply_recorded' in runtime.calls[0][1]
+    assert db.get(req['id'])['transport']==outcome
+
+
+def test_goal_admission_rechecks_guard_and_never_writes_if_busy(world,monkeypatch):
+    import _herdr_message_goal_delivery as admission
+    db,runtime,clock,worker=world
+    def read(*a):
+        runtime.agents[endpoint('b')['pane_id']]['agent_status']='working'
+        return {'status':'clear'}
+    monkeypatch.setattr(admission,'read_state',read)
+    req=db.send(endpoint('a'),endpoint('b'),'task','execute','goal-busy',now=clock[0])
+    worker.tick()
+    assert runtime.calls==[] and db.get(req['id'])['transport']=='deferred'

@@ -77,19 +77,25 @@ def text(value, limit, label):
     return value
 
 
+def _validate_state_dir(st):
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise MessageError('state directory must be owned, private and not a symlink')
+
+
+def _validate_ledger_file(st):
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1 or st.st_mode & 0o077:
+        raise MessageError('unsafe ledger file')
+
+
 class Ledger:
     def __init__(self, directory, scope):
         self.directory = Path(directory).absolute()
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        st = self.directory.lstat()
-        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
-            raise MessageError('state directory must be owned, private and not a symlink')
+        _validate_state_dir(self.directory.lstat())
         path = self.directory / 'ledger.sqlite3'
         fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1 or st.st_mode & 0o077:
-                raise MessageError('unsafe ledger file')
+            _validate_ledger_file(os.fstat(fd))
         finally:
             os.close(fd)
         self.db = sqlite3.connect(path, timeout=3, isolation_level=None)
@@ -132,6 +138,48 @@ class Ledger:
         except BaseException:
             self.db.close()
             raise
+
+    @classmethod
+    def open_readonly(cls, directory, scope):
+        """No mkdir, no O_CREAT, no DDL, no INSERT on the ledger's own rows or schema: a
+        caller limited to this path can never create or migrate the ledger, only read an
+        already-initialized one. (SQLite itself may still create -wal/-shm auxiliary
+        files for a WAL-mode database on open, read-only connection included; that is
+        SQLite's own bookkeeping, not a write this method performs.)"""
+        self = cls.__new__(cls)
+        self.directory = Path(directory).absolute()
+        try:
+            st = self.directory.lstat()
+        except FileNotFoundError:
+            raise MessageError('ledger_not_initialized') from None
+        _validate_state_dir(st)
+        path = self.directory / 'ledger.sqlite3'
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            raise MessageError('ledger_not_initialized') from None
+        try:
+            _validate_ledger_file(os.fstat(fd))
+        finally:
+            os.close(fd)
+        # path.as_uri() percent-encodes reserved URI characters (?, #, %, ...) in the
+        # path itself; appending "?mode=ro" after it is the only real query string.
+        # A raw f'file:{path}?mode=ro' would let a directory name containing those
+        # characters inject connection parameters or redirect the open target
+        # entirely (achado r180/rev-1).
+        self.db = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=3)
+        self.db.row_factory = sqlite3.Row
+        try:
+            self.db.execute('PRAGMA query_only=1')
+            self.db.execute('PRAGMA busy_timeout=3000')
+            if self.meta('scope') != scope:
+                raise MessageError('server_scope_mismatch')
+            if self.meta('schema') != '1':
+                raise MessageError('unsupported ledger schema')
+        except BaseException:
+            self.db.close()
+            raise
+        return self
 
     def __enter__(self):
         return self
@@ -427,3 +475,27 @@ class Ledger:
 
     def body(self, mid):
         return self.get(mid)['body']
+
+    def overdue_requests(self, *, now, threshold):
+        """Pending requests (no reply recorded yet) overdue past reply_deadline, or past
+        created when not yet submitted. Excludes transport='failed': delivery already
+        gave up, the worker already told the sender (see _herdr_message_worker.py), and
+        the destination never received it, so it is not whom to chase. No sender,
+        subject or body: the policy layer (which caller may call this, which destinations
+        may appear, whether the destination's current incarnation still matches) lives in
+        herdr-message, not here."""
+        rows = self.db.execute(
+            "SELECT id, destination, created, reply_deadline FROM messages "
+            "WHERE kind='request' AND requires_reply=1 AND transport != 'failed' "
+            "AND id NOT IN (SELECT request_id FROM messages WHERE kind='reply')"
+        ).fetchall()
+        result = []
+        for row in rows:
+            anchor = row['reply_deadline'] if row['reply_deadline'] is not None else row['created']
+            overdue_seconds = now - anchor
+            if overdue_seconds > threshold:
+                result.append(dict(id=row['id'], destination=json.loads(row['destination']),
+                                    created=row['created'], reply_deadline=row['reply_deadline'],
+                                    overdue_seconds=overdue_seconds))
+        result.sort(key=lambda r: -r['overdue_seconds'])
+        return result

@@ -153,6 +153,46 @@ def rel_home(p):
 def edita_spaces(a, f, novo_dir, aplicar, bkp):
     """Bloco do space na tabela SPACES do herdr-bootstrap: label, exec/scout, slug e cwd."""
     src = open(BOOTSTRAP, encoding="utf-8").read()
+    tree = ast.parse(src)
+    declarations = []
+    for statement in tree.body:
+        if isinstance(statement, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'GLOBAL_COORDINATOR' for t in statement.targets):
+            declarations.append(statement.value)
+        elif isinstance(statement, ast.AnnAssign) and isinstance(statement.target, ast.Name) and statement.target.id == 'GLOBAL_COORDINATOR':
+            declarations.append(statement.value)
+    assignments = [n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == 'GLOBAL_COORDINATOR' and isinstance(n.ctx, ast.Store)]
+    uses = [n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == 'GLOBAL_COORDINATOR' and isinstance(n.ctx, ast.Load)]
+    reflective_access = any(
+        (isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+         and n.func.id in ('globals', 'locals', 'vars', 'setattr', '__import__', 'exec', 'eval'))
+        or (isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)
+            and n.value.id == 'sys' and n.attr == 'modules')
+        for n in ast.walk(tree))
+    if uses or reflective_access:
+        raise RuntimeError('declaração global dinâmica ou referência mutável recusada')
+    if len(assignments) != len(declarations):
+        raise RuntimeError('declaração global dinâmica recusada')
+    if len(declarations) > 1:
+        raise RuntimeError('declaração global duplicada')
+    if declarations:
+        declaration = declarations[0]
+        if (not isinstance(declaration, ast.Dict) or
+                any(not isinstance(k, ast.Constant) or not isinstance(k.value, str) for k in declaration.keys) or
+                len({k.value for k in declaration.keys}) != len(declaration.keys)):
+            raise RuntimeError('declaração global dinâmica ou duplicada recusada')
+        try:
+            global_role = ast.literal_eval(declaration)
+        except (ValueError, TypeError, SyntaxError) as exc:
+            raise RuntimeError('declaração global dinâmica recusada') from exc
+        if (not isinstance(global_role, dict) or set(global_role) not in ({'name', 'hosting_space'}, {'name', 'hosting_space', 'preferred_kind'})
+                or global_role.get('name') != 'coordenador'
+                or not isinstance(global_role.get('hosting_space'), str) or not global_role['hosting_space']):
+            raise RuntimeError('declaração global inválida')
+        if 'preferred_kind' in global_role and (not isinstance(global_role['preferred_kind'], str) or
+                not re.fullmatch(r'[a-z][a-z0-9_-]{0,31}', global_role['preferred_kind'])):
+            raise RuntimeError('declaração global inválida')
+        if global_role['hosting_space'] == f['slug_velho'] and a.slug != f['slug_velho']:
+            raise RuntimeError('hosting do coordenador global requer migração explícita antes da troca de slug')
     linhas = src.splitlines(keepends=True)
     ini = next((i for i, l in enumerate(linhas) if re.match(r'\s*\("' + re.escape(a.de) + r'",', l)), None)
     if ini is None:
@@ -164,8 +204,8 @@ def edita_spaces(a, f, novo_dir, aplicar, bkp):
             linhas[fim].startswith(recuo) and re.match(r"[(#]", linhas[fim][len(recuo):])):
         fim += 1
     bloco = "".join(linhas[ini:fim])
-    # Keep the sixth field byte-for-byte: generic name substitutions must
-    # never rewrite custom option values or additional repository paths.
+    # Preserve options byte-for-byte except the explicitly declared sup name.
+    # Generic substitutions must never rewrite repository paths or other values.
     prefix='ENTRY = '
     wrapped=prefix+bloco.lstrip()
     parsed=ast.parse(wrapped).body[0].value
@@ -174,6 +214,11 @@ def edita_spaces(a, f, novo_dir, aplicar, bkp):
     suffix=''
     if isinstance(parsed,ast.Tuple) and len(parsed.elts)>5:
         option=parsed.elts[5]
+        if not isinstance(option, ast.Dict) or any(not isinstance(key, ast.Constant) or not isinstance(key.value, str)
+                                                   for key in option.keys):
+            raise RuntimeError('declaração dinâmica de opções recusada')
+        if len({key.value for key in option.keys}) != len(option.keys):
+            raise RuntimeError('declaração de opções duplicada')
         raw=wrapped.encode('utf-8').splitlines(keepends=True)
         offset=sum(len(line) for line in raw[:option.lineno-1])+option.col_offset-len(prefix)
         leading=len(bloco.encode('utf-8'))-len(bloco.lstrip().encode('utf-8'))
@@ -182,6 +227,29 @@ def edita_spaces(a, f, novo_dir, aplicar, bkp):
         suffix=bloco.encode('utf-8')[cut:].decode('utf-8')
     else:head=bloco
     sv, sn = f["slug_velho"], a.slug
+    if suffix and isinstance(option, ast.Dict):
+        for key, value in zip(option.keys, option.values):
+            if isinstance(key, ast.Constant) and key.value == 'supervisor':
+                if not isinstance(value, ast.Dict):
+                    raise RuntimeError('supervisor deve ser declaração literal')
+                if any(not isinstance(k, ast.Constant) or not isinstance(k.value, str) for k in value.keys):
+                    raise RuntimeError('declaração dinâmica de supervisor recusada')
+                if len({key.value for key in value.keys}) != len(value.keys):
+                    raise RuntimeError('declaração de supervisor duplicada')
+                names = [v for k, v in zip(value.keys, value.values)
+                         if isinstance(k, ast.Constant) and k.value == 'name']
+                if len(names) != 1 or not isinstance(names[0], ast.Constant) or not isinstance(names[0].value, str):
+                    raise RuntimeError('nome do supervisor deve ser literal único')
+                node = names[0]
+                if node.value.startswith(f'{sv}-') and node.value != f'{sv}-sup':
+                    raise RuntimeError('supervisor fora da convenção declarada')
+                if node.value == f'{sv}-sup':
+                    def position(line, col):
+                        return leading + sum(len(part) for part in raw[:line-1]) + col - len(prefix) - cut
+                    start = position(node.lineno, node.col_offset)
+                    end = position(node.end_lineno, node.end_col_offset)
+                    data = suffix.encode('utf-8')
+                    suffix = (data[:start] + json.dumps(f'{sn}-sup').encode('utf-8') + data[end:]).decode('utf-8')
     novo = head.replace(f'("{a.de}",', f'("{a.label}",', 1)
     novo = novo.replace(f'"{sv}-exec"', f'"{sn}-exec"').replace(f'"{sv}-scout"', f'"{sn}-scout"')
     novo = re.sub(r'"' + re.escape(sv) + r'"(?=,\s*\{|\s*,|\s*\))', f'"{sn}"', novo)
@@ -306,9 +374,16 @@ def salvar_estado(estado):
 
 
 def executar(a, f, mapa, gone, moverdir, novo_dir, estado):
-    rs = restart_mod()
     bkp = estado["backup"]
     feitas = estado["fases"]
+    # Retomadas pulam o pré-plano de main. Revalidar antes de qualquer fase
+    # adicional; uma recusa não encerra mais agentes nem grava novo estado.
+    if 'registros do mesh' not in feitas:
+        try:
+            edita_spaces(a, f, novo_dir, False, bkp)
+        except (OSError, ValueError, RuntimeError, SyntaxError) as exc:
+            raise SystemExit(f'preflight SPACES recusado: {exc}; estado: {estado.get("arquivo", "desconhecido")}') from exc
+    rs = restart_mod()
 
     def fase(nome, fn):
         if nome in feitas:

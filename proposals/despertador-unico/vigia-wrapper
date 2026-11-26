@@ -1,0 +1,16 @@
+#!/usr/bin/env python3
+"""Vigia novo por padrão; --legado conserva o leitor anterior sem mudar serviços."""
+import os
+from pathlib import Path
+import sys
+
+LEGACY = Path('/home/brenoperucchi/cerebro/scripts/vigia.legacy-20261112-1526')
+READER = '/home/brenoperucchi/Devs/herdr-mesh-tools/bin/herdr-spaces-vigia'
+
+if __name__ != '__main__':
+    # Compatibility for the existing legacy test suite, without executing its CLI.
+    exec(compile(LEGACY.read_bytes(), str(LEGACY), 'exec'), globals())
+elif '--legado' in sys.argv[1:]:
+    os.execv(str(LEGACY), [str(LEGACY), *[a for a in sys.argv[1:] if a != '--legado']])
+else:
+    os.execv(READER, [READER, *sys.argv[1:]])

@@ -434,6 +434,16 @@ def validar_codex(info,session,old_pid):
     restart_identity.unique_session(info,session,agentes())
     return witness
 
+def ponteiro_pos_restart(name, handshake_status):
+    """`resume` reaproveita a sessao e nao reenvia o reforco de papel. Unico caso coberto: o
+    handshake do Codex sem sessao concluiu (`done`) e entregou o reforco inteiro, que ja inclui o
+    ponteiro da regra motriz. Nos demais (Claude, Codex com sessao, handshake pulado ou falho)
+    manda so o ponteiro curto. Devolve None quando coberto, senao (enviado, detalhe)."""
+    if handshake_status == "done":
+        return None
+    return core.deliver_motor_rules_pointer(name)
+
+
 def lista(agents, procs, cache):
     linhas = []
     for a in sorted(agents, key=lambda x: x.get("name") or ""):
@@ -584,6 +594,11 @@ def run(args, caller_pane, _snapshot=None):
             name, pane, info.get("terminal_id"), core, review_groups,
             expected_cwd=restart_identity.pane_cwd(info))
         print(f"handshake: {h_status}" + (f" ({h_detail})" if h_detail else ""))
+    else:
+        h_status = None
+    ponteiro = ponteiro_pos_restart(name, h_status)
+    if ponteiro is not None:
+        print("regra motriz: ponteiro " + ("enviado" if ponteiro[0] else f"NAO enviado ({ponteiro[1]}); reenvie na mao"))
     if kind == "claude" and "Yes, I trust this folder" in tela(pane):
         print("ATENCAO: o Claude pediu confianca na pasta; aprove na mao (nao aprovo por voce).")
     log_restart({"ts": datetime.datetime.now(datetime.timezone.utc).isoformat(), "agent": name, "pane": pane,

@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "interval_seconds": 300,
+  "idle_seconds": 600,
+  "stable_intervals": 3,
+  "review_seconds": 300,
+  "retry_seconds": 600,
+  "daily_limit": 6,
+  "night_start": 23,
+  "night_end": 7,
+  "timezone": "America/Sao_Paulo",
+  "emit_enabled": false,
+  "pilot_space": "lastro-rust",
+  "pilot_start": null,
+  "pilot_seconds": 172800,
+  "old_timers": [
+    "cerebro-despertar-relogio.timer"
+  ],
+  "native_sessions": []
+}

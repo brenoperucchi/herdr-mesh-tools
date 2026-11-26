@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+"""Prévia somente de declarações; não observa nem cria agentes."""
+import argparse
+import json
+from pathlib import Path
+import runpy
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _herdr_message_ledger import MessageError
+from _herdr_message_runtime import Runtime
+from _herdr_role_catalog import CatalogError, catalog
+
+
+def main(argv=None):
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--route',required=True,help='JSON com socket/config/session explícitos')
+    args=parser.parse_args(argv)
+    try:
+        runtime=Runtime(route=json.loads(args.route))
+        bootstrap=runpy.run_path(str(Path(__file__).resolve().with_name('herdr-bootstrap')))
+        result=catalog(bootstrap['SPACES'],bootstrap.get('GLOBAL_COORDINATOR'),runtime.scope)
+        result['route_verification']='not_observed'
+        print(json.dumps(result,ensure_ascii=False))
+        return 0
+    except (CatalogError,MessageError,OSError,ValueError,KeyError,TypeError,RuntimeError) as exc:
+        print(json.dumps(dict(code='refused',reason=str(exc) if isinstance(exc,(CatalogError,MessageError)) else type(exc).__name__),ensure_ascii=False))
+        return 1
+
+
+if __name__=='__main__':
+    raise SystemExit(main())

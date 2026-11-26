@@ -60,6 +60,69 @@ bootstrap = _load_bootstrap()
 api = core.api
 
 
+def has_additional_roles(workspace_id, agents):
+    """A geometric layout cannot identify a supervisor or global coordinator."""
+    return any(a.get('workspace_id') == workspace_id and
+               (a.get('name') == 'coordenador' or str(a.get('name') or '').endswith('-sup'))
+               for a in agents)
+
+
+def workspace_requires_explicit_binding(entry, workspace_id, agents):
+    options = entry[5] if len(entry) > 5 else {}
+    global_role = getattr(bootstrap, 'GLOBAL_COORDINATOR', None)
+    if global_role is not None and (not isinstance(global_role, dict) or
+                                    not isinstance(global_role.get('hosting_space'), str)):
+        return True
+    slug = entry[4] if len(entry) > 4 else str(entry[0]).lower()
+    # A declared role remains protected even after its live name is lost.
+    return (not isinstance(options, dict) or 'supervisor' in options or
+            'global_coordinator' in options or
+            (global_role is not None and global_role['hosting_space'] == slug) or
+            has_additional_roles(workspace_id, agents))
+
+
+def same_agent_observation(before, after):
+    fields = ('name', 'agent', 'pane_id', 'terminal_id', 'workspace_id', 'tab_id', 'cwd', 'foreground_cwd',
+              'agent_status', 'revision', 'state_change_seq')
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return False
+    if any(before.get(key) != after.get(key) for key in fields):
+        return False
+    if any(not isinstance(before.get(key), str) or not before[key]
+           for key in ('agent', 'pane_id', 'terminal_id', 'workspace_id', 'tab_id', 'cwd', 'foreground_cwd', 'agent_status')):
+        return False
+    if any(type(before.get(key)) is not int or before[key] < 0 for key in ('revision', 'state_change_seq')):
+        return False
+    old_session, new_session = before.get('agent_session'), after.get('agent_session')
+    keys = ('kind', 'source', 'value')
+    return (isinstance(old_session, dict) and isinstance(new_session, dict)
+            and all(isinstance(old_session.get(key), str) and old_session[key] and
+                    old_session[key] == new_session.get(key) for key in keys))
+
+
+def workspace_agent_view(agents, workspace_id):
+    if not isinstance(agents, list):
+        return None
+    view = []
+    for agent in agents:
+        if not isinstance(agent, dict):
+            return None
+        if agent.get('workspace_id') != workspace_id:
+            continue
+        keys = ('pane_id', 'terminal_id', 'tab_id', 'agent')
+        if any(not isinstance(agent.get(key), str) or not agent[key] for key in keys):
+            return None
+        session = agent.get('agent_session')
+        if session is not None and not isinstance(session, dict):
+            return None
+        session_view = tuple(session.get(k) for k in ('kind', 'source', 'value')) if session is not None else None
+        view.append((agent['pane_id'], agent['terminal_id'], agent['tab_id'], agent['agent'],
+                     agent.get('name'), session_view))
+    if len({row[0] for row in view}) != len(view):
+        return None
+    return sorted(view)
+
+
 def role_by_position(panes_da_tab1, pane):
     """exec = coluna esquerda (x==0); rev-1 = direita em cima; rev-2 = direita
     embaixo. Layout fixado pelo herdr-bootstrap (split right, depois down) e
@@ -117,6 +180,10 @@ def main():
             continue
         ws_id = ws["workspace_id"]
 
+        if workspace_requires_explicit_binding(entry, ws_id, agents):
+            avisos.append(f"{label}: supervisor ou coordenador presente; reparo por geometria recusado")
+            continue
+
         panes = [p for p in api("pane", "list", "--workspace", ws_id)["panes"]]
         tab1 = sorted(
             [p for p in panes if p["tab_id"] == f"{ws_id}:t1"],
@@ -128,6 +195,28 @@ def main():
             rects = {p["pane_id"]: p["rect"] for p in layout["panes"]}
         else:
             rects = {}
+
+        # Do not choose a winner when the layout suggests the same role for
+        # multiple live agents, including agents whose names were lost.
+        inferred = {}
+        ambiguous = False
+        for pane in panes:
+            agent = por_pane.get(pane['pane_id'])
+            if agent is None or (agent.get('agent') == 'opencode' and
+                                 str(agent.get('name') or '').endswith('-oc')):
+                continue
+            if pane['tab_id'] == f'{ws_id}:t1':
+                rect = rects.get(pane['pane_id'])
+                if not isinstance(rect, dict) or 'x' not in rect or 'y' not in rect:
+                    ambiguous = True
+                    break
+                role = role_by_position(None, {'rect': rect})
+            else:
+                role = 'scout'
+            inferred[role] = inferred.get(role, 0) + 1
+        if ambiguous or any(count > 1 for count in inferred.values()):
+            avisos.append(f'{label}: posições ambíguas; reparo por geometria recusado')
+            continue
 
         for p in panes:
             pane_id = p["pane_id"]
@@ -182,9 +271,17 @@ def main():
                 )
                 continue
 
+            if ag.get('name'):
+                avisos.append(f"{label}/{pane_id}: nome existente '{ag['name']}' não prova papel '{papel}' — NAO renomeei")
+                continue
+
             dono = nomes_vivos.get(nome)
             if dono and dono != pane_id:
                 avisos.append(f"{label}: '{nome}' ja pertence a {dono} — NAO renomeei {pane_id} (fail-closed)")
+                continue
+
+            if not same_agent_observation(ag, ag):
+                avisos.append(f"{label}/{pane_id}: identidade ou sessão não comprovada; reparo recusado")
                 continue
 
             # cwd diverge nao bloqueia: precedente real (claude-bridge-exec roda
@@ -192,20 +289,47 @@ def main():
             if core.project_root(ag["cwd"]) != core.project_root(cwd):
                 avisos.append(f"{label}/{nome}: cwd do agent ({ag['cwd']}) diverge do SPACES ({cwd}) — reparei mesmo assim")
 
-            reparos.append((pane_id, nome, ag.get("name"), kind_esperado, papel))
+            reparos.append((pane_id, nome, ag.get("name"), kind_esperado, papel, dict(ag),
+                            ws_id, p['tab_id'], rects.get(pane_id)))
 
-    for pane_id, nome, antigo, kind, papel in reparos:
+    realizados = 0
+    for pane_id, nome, antigo, kind, papel, antes, ws_id, tab_id, rect_antes in reparos:
         de = f"'{antigo}'" if antigo else "(sem nome)"
         if args.dry_run:
             print(f"  [dry-run] herdr agent rename {pane_id} {nome}   # {papel}, era {de}")
         else:
             try:
-                api("agent", "rename", pane_id, nome)
+                atual = api('agent', 'get', pane_id)['agent']
+                if not same_agent_observation(antes, atual):
+                    avisos.append(f'{nome}: identidade/estado mudou ou não foi provado — NAO renomeei')
+                    continue
+                original_view = workspace_agent_view(agents, ws_id)
+                live_agents = api('agent', 'list')['agents']
+                if original_view is None or workspace_agent_view(live_agents, ws_id) != original_view:
+                    avisos.append(f'{nome}: composição do workspace mudou — NAO renomeei')
+                    continue
+                if tab_id == f'{ws_id}:t1':
+                    layout = api('pane', 'layout', '--pane', pane_id)['layout']
+                    matches = [p.get('rect') for p in layout['panes'] if p.get('pane_id') == pane_id]
+                    if len(matches) != 1 or matches[0] != rect_antes:
+                        avisos.append(f'{nome}: layout mudou — NAO renomeei')
+                        continue
+                try:
+                    result = api("agent", "rename", pane_id, nome)
+                except (RuntimeError, KeyError, TypeError, ValueError) as exc:
+                    avisos.append(f'{nome}: resultado do rename incerto — pare e confira o pane; sem repetir ({exc})')
+                    break
+                observado = result.get('agent') if isinstance(result, dict) else None
+                if not same_agent_observation(dict(atual, name=nome), observado):
+                    avisos.append(f'{nome}: resultado do rename incerto — pare e confira o pane; sem repetir')
+                    break
+                por_pane[pane_id].update(observado)
+                realizados += 1
                 print(f"  {pane_id} -> {nome}   ({papel}, era {de})")
-            except RuntimeError as exc:
-                avisos.append(f"{nome}: rename falhou — {exc}")
+            except (RuntimeError, KeyError, TypeError, ValueError) as exc:
+                avisos.append(f"{nome}: leitura antes do rename falhou — {exc}")
 
-    print(f"\n{len(reparos)} nome(s) {'a reparar' if args.dry_run else 'reparado(s)'}")
+    print(f"\n{len(reparos) if args.dry_run else realizados} nome(s) {'a reparar' if args.dry_run else 'reparado(s)'}")
     for a in avisos:
         print(f"  aviso: {a}")
     if volateis:

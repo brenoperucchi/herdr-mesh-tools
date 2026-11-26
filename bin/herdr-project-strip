@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""Four local projection lines. No Herdr API, model, business action or watchdog."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import select
+import sys
+import termios
+import time
+import tty
+import signal
+sys.path.insert(0,str(Path(__file__).resolve().parent))
+from _herdr_project_strip import document, validate_binding, snapshot, frame, Reader, WIDTH_POLICY
+
+
+def main(argv=None):
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--binding',required=True)
+    parser.add_argument('--binding-sha256',required=True)
+    parser.add_argument('--once',action='store_true')
+    parser.add_argument('--status-file',help='recibo local de apresentação, sem estado de negócio')
+    parser.add_argument('--launch-once',action='store_true',help='recusa reutilização do lançamento persistido')
+    args=parser.parse_args(argv)
+    try:
+        binding,sha=document(args.binding)
+        if sha!=args.binding_sha256:raise ValueError('binding_hash_changed')
+        validate_binding(binding)
+        if args.status_file and Path(args.status_file)!=Path(args.binding).with_name('renderer-status.json'):
+            raise ValueError('status_path_must_be_sibling')
+    except (OSError,ValueError,TypeError,KeyError):
+        print('PLANO   Desconhecido\nFASE    Vínculo inválido\nITEM    Desconhecido\nAGORA   Atenção; conferir vínculo com o coordenador')
+        return 1
+    if args.once or not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print(frame(snapshot(binding),120,4,ansi=False));return 0
+    fd=sys.stdin.fileno();old=termios.tcgetattr(fd)
+    last=None;reader=Reader(binding)
+    status_path=Path(args.status_file) if args.status_file else None
+    identity={}
+    if status_path:
+        own_stat=Path('/proc/self/stat').read_text().rsplit(')',1)[1].split()
+        identity=dict(pid=os.getpid(),start=own_stat[19],boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip())
+    if args.launch_once:
+        if status_path is None:return 1
+        from _herdr_project_cerebro import private_directory
+        claim=Path(args.binding).with_name('renderer-started.json')
+        private_directory(claim.parent)
+        try:
+            claim_fd=os.open(claim,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+        except FileExistsError:return 1
+        with os.fdopen(claim_fd,'wb') as stream:
+            stream.write(json.dumps(dict(schema='herdr.project-strip-start/1',**identity,binding_sha256=args.binding_sha256)).encode())
+            stream.flush();os.fsync(stream.fileno())
+        directory_fd=os.open(claim.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:os.fsync(directory_fd)
+        finally:os.close(directory_fd)
+    def report(state,value=None,geometry=None):
+        if status_path:
+            from _herdr_project_cerebro import write_private
+            displayed=bool(value and value['valid'] and geometry and geometry.lines>=4 and geometry.columns>=40)
+            write_private(status_path,dict(schema='herdr.project-strip-frame/1',**identity,
+                binding_sha256=args.binding_sha256,state=state,reported_at=time.time(),
+                valid=displayed,source_sha256=value['source_sha256'] if value else None,
+                data_unknown=not displayed or value['declared_state']=='unknown',
+                width_policy=WIDTH_POLICY,
+                rows=geometry.lines if geometry else None,columns=geometry.columns if geometry else None))
+    previous_term=signal.getsignal(signal.SIGTERM)
+    def stop(signum,stack):raise SystemExit(0)
+    signal.signal(signal.SIGTERM,stop)
+    try:
+        tty.setcbreak(fd)
+        sys.stdout.write('\033[?1049h\033[?25l');sys.stdout.flush()
+        while True:
+            value=reader.read()
+            geometry=os.get_terminal_size(sys.stdout.fileno())
+            rendered=frame(value,geometry.columns,geometry.lines)
+            if rendered!=last:sys.stdout.write(rendered);sys.stdout.flush();last=rendered
+            report('running',value,geometry)
+            deadline=time.monotonic()+1.0
+            while True:
+                remaining=deadline-time.monotonic()
+                if remaining<=0:break
+                ready,_,_=select.select([fd],[],[],remaining)
+                if not ready:break
+                key=os.read(fd,4096)
+                if not key or b'q' in key or b'Q' in key:return 0
+    finally:
+        try:
+            termios.tcsetattr(fd,termios.TCSADRAIN,old)
+            sys.stdout.write('\033[0m\033[?25h\033[?1049l');sys.stdout.flush()
+        finally:
+            signal.signal(signal.SIGTERM,previous_term)
+            report('stopped')
+    return 0
+
+
+if __name__=='__main__':raise SystemExit(main())

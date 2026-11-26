@@ -6,18 +6,42 @@ import os
 from pathlib import Path
 import sqlite3
 import sys
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _herdr_message_ledger import FAILED_WINDOW_SECONDS, Ledger, MessageError, encode, same_endpoint
 from _herdr_message_runtime import Runtime
 from _herdr_message_worker import Worker, healthy
 
+# Decisão do coordenador, 2026-11-17 18:43
+# (.herdr/DECISAO-COORDENADOR-LEITURA-PEDIDOS-ATRASADOS-20261117-1843.txt), pedido
+# 7171ae5a: leitura agregada, sem sender/assunto/corpo, só para o caller provado
+# cerebro-vigia via Runtime.caller() (prova nunca afrouxada — hospedagem errada
+# dá recusa, nunca vazamento), e só para destinos na whitelist abaixo. Guardian e
+# qualquer space fora da lista nunca aparecem, nem como contagem. A autorização e a
+# abertura do ledger (Ledger.open_readonly, sem mkdir/DDL/INSERT) acontecem antes de
+# qualquer leitura — achado r179/rev-1. O campo de saída é created_at (não created),
+# igual ao texto literal da decisão e da resposta 3f167917 ao coordenador — achado
+# r179/rev-1. A linha só aparece se o destino atual (Runtime.get, mesmo mecanismo do
+# "send") ainda corresponder ao endpoint gravado e o transport não for 'failed' —
+# sem isso, uma troca de encarnação (reboot/herdr-swap) ou uma entrega que já
+# desistiu ficariam cobrando pra sempre um destino que nunca vai conseguir abrir ou
+# responder — achado r179/rev-2, P2.
+# A whitelist é PILOT_DESTINATIONS (fonte única desde 19/11, 11 destinos): os 10 spaces do piloto
+# (decisão 12:09, DECISAO-COORDENADOR-ALVOS-PRODUTOR-VIGIA-20261117-1209.txt, os mesmos read_targets de
+# .herdr/u10-vigia-targets-20261117-1300/) mais trade-estatistico-exec. Fica no código e não em .herdr/*
+# porque .herdr/* não é versionado (achado r179, P2/P3: o teste de consistência não pode depender de
+# arquivo fora do Git).
+# OVERDUE_OBSERVER e OVERDUE_PILOT_DESTINATIONS são apelidos de PILOT_OBSERVER e PILOT_DESTINATIONS,
+# definidos mais abaixo junto do health --deferred (DECISAO-COORDENADOR-U30-BASE-A-E-OVERDUE-N1-2344.txt).
+OVERDUE_THRESHOLD_SECONDS = 900
+
 
 # health --deferred: o observador vê a fila de entregas só dos destinos do piloto; qualquer
 # outro caller provado vê apenas a própria. Mesma lista e mesma regra do `overdue`
 # (DECISAO-COORDENADOR-LEITURA-PEDIDOS-ATRASADOS-20261117-1843.txt, item 2: space fora da
-# lista nunca aparece, nem como contagem). A lista é a do `overdue` mais trade-estatistico-exec
-# (DECISAO-COORDENADOR-HEALTH-FAILED-20261119-2319.txt). `health --deferred` e `health --failed`
+# lista nunca aparece, nem como contagem). A lista é a do piloto (decisão 12:09) mais
+# trade-estatistico-exec (decisões de 19/11 23:19 e 23:44). `health --deferred` e `health --failed`
 # usam a mesma constante PILOT_DESTINATIONS; os nomes DEFERRED_ e FAILED_ são apelidos dela.
 PILOT_OBSERVER = 'cerebro-vigia'
 PILOT_DESTINATIONS = frozenset((
@@ -32,6 +56,8 @@ DEFERRED_PILOT_DESTINATIONS = PILOT_DESTINATIONS
 # código curto do motivo). Só leitura, mesma visibilidade do --deferred.
 FAILED_OBSERVER = PILOT_OBSERVER
 FAILED_PILOT_DESTINATIONS = PILOT_DESTINATIONS
+OVERDUE_OBSERVER = PILOT_OBSERVER
+OVERDUE_PILOT_DESTINATIONS = PILOT_DESTINATIONS
 
 
 def body(args):
@@ -55,7 +81,7 @@ def participant(db, mid, caller):
     return m
 
 
-def execute(args, db, runtime):
+def execute(args, db, runtime, *, caller=None):
     if args.command == 'worker':
         Worker(db, runtime).run(interval=args.interval)
         return dict(code='worker_stopped')
@@ -74,7 +100,10 @@ def execute(args, db, runtime):
             since = FAILED_WINDOW_SECONDS if getattr(args, 'since', None) is None else args.since
             result['failed'] = db.failed_summary(runtime.caller(), FAILED_OBSERVER, FAILED_PILOT_DESTINATIONS, since=since)
         return result
-    caller = runtime.caller()
+    observed = runtime.caller()
+    if caller is not None and not same_endpoint(caller, observed):
+        raise MessageError('identity_unproven: caller changed before operation')
+    caller = observed
     if args.command == 'send':
         if not healthy(db):
             raise MessageError('worker_unavailable: nothing enqueued; supervisor requires approval/activation')
@@ -98,6 +127,24 @@ def execute(args, db, runtime):
     if args.command == 'show':
         participant(db, args.id, caller)
         return dict(code='body', id=args.id, body=db.body(args.id))
+    if args.command == 'overdue':
+        rows = db.overdue_requests(now=time.time(), threshold=OVERDUE_THRESHOLD_SECONDS)
+        current = {}
+        requests = []
+        for r in rows:
+            name = r['destination'].get('name')
+            if name not in OVERDUE_PILOT_DESTINATIONS:
+                continue
+            if name not in current:
+                try:
+                    current[name] = runtime.get(name)
+                except MessageError:
+                    current[name] = None
+            if current[name] is None or not same_endpoint(r['destination'], current[name]):
+                continue
+            requests.append(dict(id=r['id'], destination=name, created_at=r['created'],
+                                 reply_deadline=r['reply_deadline'], overdue_seconds=r['overdue_seconds']))
+        return dict(code='overdue', requests=requests, worker_healthy=healthy(db))
     raise MessageError('unknown command')
 
 
@@ -128,6 +175,7 @@ def main(argv=None):
         cmd.add_argument('id', nargs='?')
     show = commands.add_parser('show', help='show body to the observed participants')
     show.add_argument('id')
+    commands.add_parser('overdue', help='pending requests overdue >15min for the pilot observer only; no sender/subject/body')
     worker = commands.add_parser('worker', help='foreground entrypoint for an approved supervisor, not for caller-side waiting')
     worker.add_argument('--interval', type=float, default=2)
     commands.add_parser('reconcile', help='one exclusive reconciliation pass; no service installation')
@@ -154,8 +202,15 @@ def main(argv=None):
         state = args.state_dir or str(Path.home() / '.local/state/herdr-message' / runtime.scope)
         if args.command == 'worker' and (not 0.1 <= args.interval <= 30):
             raise MessageError('worker interval must be between 0.1 and 30 seconds')
-        with Ledger(state, runtime.scope) as db:
-            result = execute(args, db, runtime)
+        # Caller proof precedes even creation/migration of the private ledger.
+        caller = None if args.command in ('worker', 'health', 'reconcile') else runtime.caller()
+        # overdue's authorization (achado r179/rev-1) is checked here, before the ledger
+        # is opened at all, never inside execute() after the open already happened.
+        if args.command == 'overdue' and (caller is None or caller.get('name') != OVERDUE_OBSERVER):
+            raise MessageError('overdue_caller_not_authorized')
+        opener = Ledger.open_readonly if args.command == 'overdue' else Ledger
+        with opener(state, runtime.scope) as db:
+            result = execute(args, db, runtime, caller=caller)
         print(json.dumps(result, ensure_ascii=False))
         return 3 if result['code'] == 'worker_unavailable' else 0
     except (MessageError, OSError, UnicodeError, sqlite3.Error) as exc:

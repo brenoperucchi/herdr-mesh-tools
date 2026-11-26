@@ -49,6 +49,8 @@ def world(tmp_path,monkeypatch):
     monkeypatch.setattr(m.restart_guard,'authorize',lambda *a,**k:None)
     monkeypatch.setattr(m.review_wake,'proven_caller_context',lambda *a,**k:__import__('contextlib').nullcontext('caller-pane'))
     handshake_calls=[]
+    # O ponteiro da regra motriz tem testes proprios (test_motor_rules_pointer); aqui a propriedade e' 'sem agent get apos o kill'.
+    monkeypatch.setattr(m,'ponteiro_pos_restart',lambda *a,**k:(True,None))
     monkeypatch.setattr(m.codex_handshake,'after_restart',lambda *a,**k:handshake_calls.append((a[:3],k)) or ('stubbed',None))
     def stopped(pid):
         processes.pop(pid,None);live.clear()

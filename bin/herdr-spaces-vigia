@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Painel leitor do despertador. Não consulta panes nem executa tick."""
+import argparse
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _herdr_wake_dashboard import decode_journal, project_cycle, dashboard, render, records, append_log, pending_records, pending_log_records, valid_cycle, finite, logical_order
+from _herdr_wake_sources import read_json, clean
+from _herdr_wake_view import project as health_view
+
+DEFAULT = Path.home() / '.local/state/herdr-spaces-wake-observation'
+REGISTRY = Path('/home/brenoperucchi/cerebro/estudos/2026-11-06-painel-coordenador-mockup/coordenacao.json')
+
+
+def read_fixture(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode) or before.st_size > 32 * 1024 * 1024:
+            raise ValueError('journal_fixture_unsafe')
+        raw = stream.read(32 * 1024 * 1024 + 1)
+        after = os.fstat(stream.fileno())
+    if len(raw) > 32 * 1024 * 1024 or (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+        raise ValueError('journal_fixture_changed')
+    return raw.decode().splitlines()
+
+
+def journal_lines():
+    env = os.environ.copy()
+    directory = Path('/run/user') / str(os.getuid())
+    try:
+        st = directory.stat(); bus = (directory / 'bus').stat()
+        if st.st_uid == os.getuid() and stat.S_ISDIR(st.st_mode) and bus.st_uid == os.getuid() and stat.S_ISSOCK(bus.st_mode):
+            env.setdefault('XDG_RUNTIME_DIR', str(directory))
+            env.setdefault('DBUS_SESSION_BUS_ADDRESS', 'unix:path=' + str(directory / 'bus'))
+    except OSError:
+        pass
+    result = subprocess.run(['journalctl', '--user', '-u', 'herdr-spaces-wake.service', '--no-pager',
+                             '--since=-30hours', '--lines=5000', '--output=json'],
+                            env=env, capture_output=True, text=True, timeout=10)
+    if result.returncode or len(result.stdout.encode()) > 32 * 1024 * 1024:
+        raise ValueError('journal_unavailable_or_oversized')
+    return result.stdout.splitlines()
+
+
+def fingerprint(path):
+    value = path.lstat()
+    if not stat.S_ISREG(value.st_mode):
+        raise ValueError('source_type_invalid')
+    return (value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns)
+
+
+def load_current(directory, registry):
+    errors = []
+    summary = state = None
+    try:
+        summary_path, state_path = directory / 'summary.json', directory / 'state.json'
+        summary_version, state_version = fingerprint(summary_path), fingerprint(state_path)
+        summary = read_json(summary_path)
+        state = read_json(state_path)
+        if (not isinstance(summary, dict) or not isinstance(state, dict)
+                or not isinstance(state.get('observations', {}), dict)
+                or not isinstance(state.get('incidents', {}), dict)):
+            raise ValueError('state_shape_invalid')
+        state['_vigia_generation_verified'] = False
+        if (summary_version != fingerprint(summary_path) or state_version != fingerprint(state_path)
+                or state_version[3] > summary_version[3]
+                or not valid_cycle(summary)
+                or state.get('schema') != 'herdr-spaces-wake-state-v1'
+                or state.get('mode') != summary.get('mode')):
+            errors.append('geração do estado não comprovada; detalhes não atribuídos ao ciclo')
+        else:
+            state['_vigia_generation_verified'] = True
+    except (OSError, ValueError, TypeError):
+        summary = summary if isinstance(summary, dict) else None
+        state = None
+        errors.append('fontes do ciclo indisponíveis; não é prova de ausência de trabalho')
+    names = {}
+    try:
+        reg = read_json(registry)
+        for row in reg['spaces']:
+            execs = [r[1] for r in row.get('agentes', []) if isinstance(r, list) and len(r) == 3 and r[0] == 'exec']
+            if len(execs) == 1:
+                names[row['space']] = execs[0]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        errors.append('cadastro atual indisponível; nomes desconhecidos')
+    return summary, state, names, errors
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--state-dir', type=Path, default=DEFAULT)
+    p.add_argument('--registry', type=Path, default=REGISTRY)
+    p.add_argument('--journal-file', type=Path, help='fixture local explícita; não consulta journal real')
+    p.add_argument('--log', type=Path, help='log próprio; padrão: vigia.jsonl no diretório privado')
+    p.add_argument('--no-log', action='store_true')
+    p.add_argument('--once', action='store_true')
+    p.add_argument('--json', action='store_true')
+    p.add_argument('--problemas', action='store_true')
+    p.add_argument('-n', type=int, default=6)
+    p.add_argument('--interval', type=int, default=5)
+    args = p.parse_args(argv)
+    if args.n < 1 or args.n > 5000 or not 1 <= args.interval <= 60:
+        p.error('histórico1–5000 e intervalo1–60 segundos')
+    last_key = object(); cached = []; journal_errors = []; last_log_key = None
+    try:
+        while True:
+            summary, state, names, errors = load_current(args.state_dir, args.registry)
+            try:
+                lines = read_fixture(args.journal_file) if args.journal_file else journal_lines()
+                cached, journal_errors = decode_journal(lines)
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                journal_errors = ['journal indisponível; histórico incompleto']
+            raw = list(cached)
+            if summary and not valid_cycle(summary):
+                errors.append('resumo atual inválido; mantido apenas histórico comprovado')
+            if summary and valid_cycle(summary) and not any(c.get('boot') == summary.get('boot') and c.get('cycles') == summary.get('cycles') and c.get('finished_at') == summary.get('finished_at') and c.get('mode') == summary.get('mode') for c in raw):
+                snapshot = dict(summary)
+                snapshot['_reader_snapshot'] = True
+                raw.append(snapshot)
+            projections = []
+            validated = []
+            for c in raw:
+                if isinstance(c, dict) and finite(c.get('finished_at')) and (valid_cycle(c) or c.get('schema') == 'herdr-wake-cycle-lifecycle-v1'):
+                    validated.append(c)
+                else:
+                    errors.append('ciclo/timestamp inválido rejeitado, sem atribuir hora fictícia')
+            boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+            for c in logical_order(validated, current_boot=boot):
+                try:
+                    projections.append(project_cycle(c, state, names))
+                except (ValueError, TypeError, KeyError, AttributeError):
+                    errors.append('ciclo rejeitado por formato ou vínculo inconsistente')
+            errors.extend(journal_errors)
+            boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+            try:
+                source_health = health_view(args.state_dir)
+                if (not isinstance(source_health, dict) or type(source_health.get('healthy')) is not bool
+                        or not all(isinstance(source_health.get(k, []), list) and all(isinstance(v, dict) for v in source_health.get(k, [])) for k in ('itens','proposals'))):
+                    raise ValueError('health_shape_invalid')
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                source_health = {'healthy':False,'reason':'fonte de saúde inválida'}
+                errors.append('falha na fonte de saúde; leitura não conferida')
+            if source_health.get('reason') == 'wake_source_unavailable':
+                errors.append('fonte de saúde indisponível ou malformada')
+            alerts = source_health.get('itens', []) + source_health.get('proposals', [])
+            pending = pending_records(state, alerts)
+            all_records = [r for c in projections for r in records(c)] + pending_log_records(pending, time.time())
+            log_key = tuple(record['record_id'] for record in all_records)
+            if not args.no_log and log_key != last_log_key:
+                try:
+                    append_log(args.log or args.state_dir / 'vigia.jsonl', all_records)
+                    last_log_key = log_key
+                except (OSError, ValueError, KeyError, TypeError):
+                    errors.append('log próprio indisponível/inseguro; fontes permanecem intactas')
+            view = dashboard(projections, now=time.time(), boot=boot, errors=sorted(set(errors)), pending=pending)
+            if not source_health['healthy']:
+                view.update(healthy=False)
+                if (view.get('latest') or {}).get('cycle_status') not in ('failed','incomplete'):
+                    view['health_reason'] = 'sem ciclo há mais de 15 min ou outra inicialização' if source_health.get('reason') == 'no_cycle_over_15min_or_reboot' and source_health.get('age_seconds', 0) > 900 else 'fonte de saúde não conferida ou falha registrada: ' + source_health['reason']
+            if args.json:
+                print(json.dumps(view, ensure_ascii=False), flush=True)
+            else:
+                if sys.stdout.isatty() and not args.once:
+                    print('\033[2J\033[H', end='')
+                print(render(view, problems=args.problemas, color=sys.stdout.isatty(), count=args.n), flush=True)
+                print('Log próprio: ' + str(args.log or args.state_dir / 'vigia.jsonl') if not args.no_log else 'Log desativado nesta leitura', flush=True)
+            if args.once:
+                return 0 if not errors else 1
+            time.sleep(args.interval)
+    except KeyboardInterrupt:
+        return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

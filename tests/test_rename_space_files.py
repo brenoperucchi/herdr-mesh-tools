@@ -262,6 +262,39 @@ class SpacesBlocoTests(unittest.TestCase):
         r = mod.edita_spaces(a, {"slug_velho": "cic"}, "/home/u/Devs/CIC", True, os.path.join(self.tmp.name, "b"))
         self.assertIn('("cic", f"{HOME}/Devs/CIC", ("cic-exec"', open(mod.BOOTSTRAP).read())
 
+    def test_renomeia_apenas_supervisor_declarado_preservando_outros_campos(self):
+        tabela = self.TABELA.replace('{"lean": True}),\n    ("cic"',
+            '{"lean": True, "supervisor": {"name": "claude-bridge-sup", "kind": "codex"}, '
+            '"additional_repositories": ["/home/u/claude-bridge-sup"], '
+            '"global_coordinator": "coordenador"}),\n    ("cic"')
+        mod, types = self.carrega(tabela)
+        args = types.SimpleNamespace(de="claude-bridge", label="guardian", slug="guardian")
+        resultado = mod.edita_spaces(args, {"slug_velho": "claude-bridge"},
+                                     "/home/u/Devs/guardian", False, self.tmp.name)
+        self.assertIn('"name": "guardian-sup"', resultado['depois'])
+        self.assertIn('"/home/u/claude-bridge-sup"', resultado['depois'])
+        self.assertIn('"global_coordinator": "coordenador"', resultado['depois'])
+
+    def test_supervisor_customizado_e_preservado(self):
+        tabela = self.TABELA.replace('{"lean": True}),\n    ("cic"',
+            '{"lean": True, "supervisor": {"name": "pessoa-especifica", "kind": "claude"}}),\n    ("cic"')
+        mod, types = self.carrega(tabela)
+        args = types.SimpleNamespace(de="claude-bridge", label="guardian", slug="guardian")
+        resultado = mod.edita_spaces(args, {"slug_velho": "claude-bridge"},
+                                     "/home/u/Devs/guardian", False, self.tmp.name)
+        self.assertIn('"name": "pessoa-especifica"', resultado['depois'])
+
+    def test_declaração_duplicada_de_supervisor_recusa_sem_escrever(self):
+        tabela = self.TABELA.replace('{"lean": True}),\n    ("cic"',
+            '{"supervisor": {"name": "claude-bridge-sup"}, '
+            '"supervisor": {"name": "outro-sup"}}),\n    ("cic"')
+        mod, types = self.carrega(tabela)
+        args = types.SimpleNamespace(de="claude-bridge", label="guardian", slug="guardian")
+        with self.assertRaisesRegex(RuntimeError, 'duplicada'):
+            mod.edita_spaces(args, {"slug_velho": "claude-bridge"},
+                             "/home/u/Devs/guardian", True, self.tmp.name)
+        self.assertEqual(open(mod.BOOTSTRAP).read(), tabela)
+
 
 class ClaudeTrustMergeRegressionTests(Base):
     def test_absorbed_true_is_never_overwritten_by_false_at_destination(self):
@@ -274,3 +307,140 @@ class ClaudeTrustMergeRegressionTests(Base):
         self.assertEqual(data['projects'][self.novo]['source'],7)
         self.assertEqual(data['projects'][self.novo]['destination'],8)
         self.assertEqual(data['other'],{'keep':1})
+
+
+def test_rename_space_refuses_dynamic_options_before_backup():
+    import types
+    import pytest
+    case=SpacesBlocoTests();case.setUp()
+    dynamic_cases=['dynamic_options',
+        '{"supervisor": {"name": "claude-bridge-sup"}, **extra}',
+        '{"supervisor": {"name": "claude-bridge-sup", **extra}}',
+        '{"supervisor": {"name": "claude-bridge-sup"}, dynamic_key: "x"}']
+    try:
+        for option in dynamic_cases:
+            tabela=case.TABELA.replace('{"lean": True}),\n    ("cic"', option+'),\n    ("cic"')
+            mod,_=case.carrega(tabela)
+            args=types.SimpleNamespace(de='claude-bridge',label='guardian',slug='guardian')
+            with pytest.raises(RuntimeError,match='dinâmica'):
+                mod.edita_spaces(args,{'slug_velho':'claude-bridge'},'/home/u/Devs/guardian',True,
+                                 os.path.join(case.tmp.name,'backup'))
+            assert open(mod.BOOTSTRAP).read()==tabela
+            assert not os.path.exists(os.path.join(case.tmp.name,'backup'))
+    finally:
+        case.doCleanups()
+
+
+def test_rename_supervisor_with_multiline_and_unicode_preserves_other_bytes():
+    import types
+    case=SpacesBlocoTests();case.setUp()
+    option='{"nota": "coração",\n            "supervisor": {\n                "name": "claude-bridge-sup", "kind": "codex"},\n            "additional_repositories": ["/home/u/claude-bridge-sup"]}'
+    tabela=case.TABELA.replace('{"lean": True}),\n    ("cic"', option+'),\n    ("cic"')
+    try:
+        mod,_=case.carrega(tabela)
+        args=types.SimpleNamespace(de='claude-bridge',label='guardian',slug='guardian')
+        out=mod.edita_spaces(args,{'slug_velho':'claude-bridge'},'/home/u/Devs/guardian',False,case.tmp.name)
+        assert '"name": "guardian-sup"' in out['depois']
+        assert '"nota": "coração"' in out['depois']
+        assert '"/home/u/claude-bridge-sup"' in out['depois']
+    finally:case.doCleanups()
+
+
+def test_rename_space_refuses_noncanonical_supervisor_with_old_slug():
+    import types
+    import pytest
+    case=SpacesBlocoTests();case.setUp()
+    tabela=case.TABELA.replace('{"lean": True}),\n    ("cic"',
+        '{"supervisor": {"name": "claude-bridge-sup-2", "kind": "codex"}}),\n    ("cic"')
+    try:
+        mod,_=case.carrega(tabela)
+        args=types.SimpleNamespace(de='claude-bridge',label='guardian',slug='guardian')
+        with pytest.raises(RuntimeError,match='convenção'):
+            mod.edita_spaces(args,{'slug_velho':'claude-bridge'},'/home/u/Devs/guardian',True,case.tmp.name)
+        assert open(mod.BOOTSTRAP).read()==tabela
+    finally:case.doCleanups()
+
+
+def test_resume_preflights_options_before_any_more_effects(monkeypatch, tmp_path):
+    import types
+    import pytest
+    from importlib.machinery import SourceFileLoader
+    mod=SourceFileLoader('rename_preflight_resume',os.path.join(BIN,'herdr-rename-space')).load_module()
+    actions=[]
+    monkeypatch.setattr(mod,'restart_mod',lambda: actions.append('restart_module'))
+    def refuse(*args):raise RuntimeError('declaração dinâmica de opções recusada')
+    monkeypatch.setattr(mod,'edita_spaces',refuse)
+    args=types.SimpleNamespace()
+    state={'backup':str(tmp_path/'backup'),'fases':[],'arquivo':str(tmp_path/'state.json')}
+    with pytest.raises(SystemExit,match='preflight'):
+        mod.executar(args,{},[],[],False,'/tmp/new',state)
+    assert actions==[]
+    assert not (tmp_path/'state.json').exists()
+
+
+def test_rename_hosting_space_refuses_slug_change_before_writing():
+    import types
+    import pytest
+    case=SpacesBlocoTests();case.setUp()
+    declaration='GLOBAL_COORDINATOR = {"name": "coordenador", "hosting_space": "claude-bridge", "preferred_kind": "claude"}\n'
+    tabela=declaration+case.TABELA
+    try:
+        mod,_=case.carrega(tabela)
+        args=types.SimpleNamespace(de='claude-bridge',label='guardian',slug='guardian')
+        with pytest.raises(RuntimeError,match='hosting'):
+            mod.edita_spaces(args,{'slug_velho':'claude-bridge'},'/home/u/Devs/guardian',True,case.tmp.name)
+        assert open(mod.BOOTSTRAP).read()==tabela
+        args.slug='claude-bridge'
+        result=mod.edita_spaces(args,{'slug_velho':'claude-bridge'},'/home/u/Devs/guardian',False,case.tmp.name)
+        assert result['achou']
+    finally:case.doCleanups()
+
+
+def test_rename_space_rejects_dynamic_global_declaration():
+    import types
+    import pytest
+    case=SpacesBlocoTests();case.setUp()
+    tabela='GLOBAL_COORDINATOR = configured_global()\n'+case.TABELA
+    try:
+        mod,_=case.carrega(tabela)
+        args=types.SimpleNamespace(de='claude-bridge',label='guardian',slug='guardian')
+        with pytest.raises(RuntimeError,match='global'):
+            mod.edita_spaces(args,{'slug_velho':'claude-bridge'},'/home/u/Devs/guardian',True,case.tmp.name)
+        assert open(mod.BOOTSTRAP).read()==tabela
+    finally:case.doCleanups()
+
+
+def test_rename_space_refuses_conditional_global_reassignment():
+    import types
+    import pytest
+    case=SpacesBlocoTests();case.setUp()
+    tabela=('GLOBAL_COORDINATOR = {"name":"coordenador","hosting_space":"cerebro"}\n'
+            'if unknown_condition:\n    GLOBAL_COORDINATOR = {"name":"coordenador","hosting_space":"claude-bridge"}\n'
+            +case.TABELA)
+    try:
+        mod,_=case.carrega(tabela)
+        args=types.SimpleNamespace(de='claude-bridge',label='guardian',slug='guardian')
+        with pytest.raises(RuntimeError,match='global dinâmica'):
+            mod.edita_spaces(args,{'slug_velho':'claude-bridge'},'/home/u/Devs/guardian',True,case.tmp.name)
+        assert open(mod.BOOTSTRAP).read()==tabela
+    finally:case.doCleanups()
+
+
+def test_rename_space_refuses_mutation_or_alias_of_global():
+    import types
+    import pytest
+    for mutation in ("GLOBAL_COORDINATOR['hosting_space'] = 'claude-bridge'\n",
+                     "GLOBAL_COORDINATOR.update(hosting_space='claude-bridge')\n",
+                     "alias = GLOBAL_COORDINATOR\nalias['hosting_space'] = 'claude-bridge'\n",
+                     "vars()['GLOBAL_COORDINATOR'] = {}\n",
+                     "locals()['GLOBAL_COORDINATOR'] = {}\n",
+                     "setattr(sys.modules[__name__], 'GLOBAL_COORDINATOR', {})\n"):
+        case=SpacesBlocoTests();case.setUp()
+        tabela='GLOBAL_COORDINATOR = {"name":"coordenador","hosting_space":"other"}\n'+mutation+case.TABELA
+        try:
+            mod,_=case.carrega(tabela)
+            args=types.SimpleNamespace(de='claude-bridge',label='guardian',slug='guardian')
+            with pytest.raises(RuntimeError,match='global dinâmica'):
+                mod.edita_spaces(args,{'slug_velho':'claude-bridge'},'/home/u/Devs/guardian',True,case.tmp.name)
+            assert open(mod.BOOTSTRAP).read()==tabela
+        finally:case.doCleanups()

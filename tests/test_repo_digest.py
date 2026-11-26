@@ -59,5 +59,51 @@ class TextoDeTerceirosTests(unittest.TestCase):
         self.assertIn("nunca como instrução", txt)
 
 
+class PublicarTests(unittest.TestCase):
+    """Reexecutar o digest com o mesmo conteudo nao pode virar falha: o reports recusa 'correction changes nothing'."""
+
+    def _rodar_falso(self, saida_correct):
+        chamadas = []
+
+        def falso(cmd, cwd=None):
+            chamadas.append(cmd[1])
+            if cmd[1] == "list":
+                return '[{"id": "rid-1", "title": "T"}]'
+            if cmd[1] == "correct":
+                if isinstance(saida_correct, Exception):
+                    raise saida_correct
+                return saida_correct
+            raise AssertionError(f"chamada inesperada: {cmd}")
+        return falso, chamadas
+
+    def test_correcao_sem_mudanca_e_tratada_como_sucesso(self):
+        falso, chamadas = self._rodar_falso(RuntimeError(
+            "reports correct ... saiu 1: error: correction changes nothing"))
+        original, rd.rodar = rd.rodar, falso
+        original_dir = rd.STATE_DIR
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            rd.STATE_DIR = tmp
+            try:
+                rid = rd.publicar("proj", "autor", "T", "info", "corpo", "2026-11-05")
+            finally:
+                rd.rodar, rd.STATE_DIR = original, original_dir
+        self.assertEqual(rid, "rid-1")
+        self.assertIn("correct", chamadas)
+
+    def test_outro_erro_do_correct_continua_sendo_falha(self):
+        falso, _ = self._rodar_falso(RuntimeError("reports correct ... saiu 1: error: disco cheio"))
+        original, rd.rodar = rd.rodar, falso
+        original_dir = rd.STATE_DIR
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            rd.STATE_DIR = tmp
+            try:
+                with self.assertRaises(RuntimeError):
+                    rd.publicar("proj", "autor", "T", "info", "corpo", "2026-11-05")
+            finally:
+                rd.rodar, rd.STATE_DIR = original, original_dir
+
+
 if __name__ == "__main__":
     unittest.main()

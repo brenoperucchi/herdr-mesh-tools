@@ -167,6 +167,13 @@ def freeze_diff(cwd, base_ref, round_dir):
     git), qualquer nome com acento/cedilha/etc sai citado e escapado em texto
     normal, o que quebra o pathspec do 'add -N' e aborta o lote inteiro,
     inclusive os arquivos ASCII que vieram junto. -z desliga o quoting.
+
+    --literal-pathspecs (achado da revisão r172, rev-2): sem ele, um nome de
+    arquivo untracked com magia de pathspec (ex. "*", "?", "[...]", ":(...)")
+    faz o 'add -N'/'reset' casarem contra mais do que o path literal.
+    Reproduzido: um untracked chamado "*" fazia o 'reset' do finally desfazer
+    staging alheio em silêncio ("M  a.txt" virava " M a.txt", sem relação
+    com a rodada).
     """
     inventory = subprocess.run(
         ["git", "-C", cwd, "ls-files", "--others", "--exclude-standard", "-z"],
@@ -175,11 +182,20 @@ def freeze_diff(cwd, base_ref, round_dir):
     if inventory.returncode != 0:
         raise RuntimeError(f"inventário de untracked falhou: {inventory.stderr.strip()}")
     untracked = [p for p in inventory.stdout.split("\0") if p]
+    # Achado operacional 2026-11-17 (cerebro-183, repo com árvore enorme de
+    # untracked): a lista inteira de paths como argv excede ARG_MAX e o
+    # subprocess nem chega a rodar (OSError "Argument list too long" antes
+    # de qualquer CompletedProcess). --pathspec-from-file=- lê do stdin, sem
+    # limite de argv.
+    untracked_nul = ("\0".join(untracked) + "\0").encode() if untracked else b""
     try:
         if untracked:
-            added = subprocess.run(["git", "-C", cwd, "add", "-N", "--"] + untracked, capture_output=True, text=True)
+            added = subprocess.run(
+                ["git", "--literal-pathspecs", "-C", cwd, "add", "-N", "--pathspec-from-file=-", "--pathspec-file-nul"],
+                input=untracked_nul, capture_output=True,
+            )
             if added.returncode != 0:
-                raise RuntimeError(f"git add -N falhou (untracked ficariam de fora do diff): {added.stderr.strip()}")
+                raise RuntimeError(f"git add -N falhou (untracked ficariam de fora do diff): {added.stderr.decode(errors='replace').strip()}")
         layers = {
             "diff.patch": [base_ref],
             "index.patch": ["--cached", base_ref],
@@ -198,7 +214,10 @@ def freeze_diff(cwd, base_ref, round_dir):
             raise RuntimeError(f"nada pra revisar — diffs contra {base_ref} vazios em {cwd}")
     finally:
         if untracked:
-            subprocess.run(["git", "-C", cwd, "reset", "--"] + untracked, capture_output=True, text=True)
+            subprocess.run(
+                ["git", "--literal-pathspecs", "-C", cwd, "reset", "--pathspec-from-file=-", "--pathspec-file-nul"],
+                input=untracked_nul, capture_output=True,
+            )
 
     head = subprocess.run(["git", "-C", cwd, "rev-parse", "HEAD"], capture_output=True, text=True)
     if head.returncode != 0:

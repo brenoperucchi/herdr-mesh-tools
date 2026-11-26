@@ -1,0 +1,6 @@
+{
+  "hooks": {
+    "SessionStart": [{"hooks": [{"type": "command", "command": "/home/brenoperucchi/Devs/herdr-mesh-tools/bin/herdr-spaces-wake hook", "timeout": 5}]}],
+    "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "/home/brenoperucchi/Devs/herdr-mesh-tools/bin/herdr-spaces-wake hook", "timeout": 5}]}]
+  }
+}

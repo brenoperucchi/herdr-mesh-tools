@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""Prepare/open an explicitly bound Codex project brain; no automatic goal."""
+import argparse
+import json
+from pathlib import Path
+import sys
+import sqlite3
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _herdr_project_cerebro import Engine, Refused, OutcomeUnknown
+from _herdr_project_cerebro_runtime import Backend
+from _herdr_message_ledger import MessageError
+from _herdr_project_presentation import Composite
+from _herdr_project_presentation_runtime import NativePanels
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--route', required=True, help='JSON com socket/config/session explícitos')
+    commands = parser.add_subparsers(dest='command', required=True)
+    opening = commands.add_parser('open', help='dry-run por padrão; --apply requer coordenador provado')
+    for flag in ('project','root','space','executor','supervisor','name','instructions','model','effort'):
+        opening.add_argument('--'+flag, required=True)
+    opening.add_argument('--apply', action='store_true')
+    opening.add_argument('--rehydrate', action='store_true')
+    opening.add_argument('--faixa-abaixo', choices=('papel','coordenador'), help='âncora explícita da faixa nova')
+    opening.add_argument('--faixa-origem', choices=('papel','executor','coordenador'), help='origem semântica declarada, sem concessão de autoridade')
+    opening.add_argument('--sem-faixa', action='store_true', help='optout explícito para nova operação')
+    opening.add_argument('--motivo-sem-faixa')
+    checking = commands.add_parser('check', help='somente leitura; não espera nem envia')
+    acknowledgement = commands.add_parser('ack', help='o próprio alvo confirma a leitura atual')
+    for command in (checking, acknowledgement):
+        command.add_argument('--root', required=True)
+        command.add_argument('--space', required=True)
+    acknowledgement.add_argument('--operation', required=True)
+    acknowledgement.add_argument('--sha256', required=True)
+    args = parser.parse_args(argv)
+    try:
+        backend = Backend(json.loads(args.route))
+        engine = Engine(backend, Path.home()/'.local/state/herdr-project-cerebro'/backend.scope)
+        composite = Composite(engine,NativePanels(backend),Path.home()/'.local/state/herdr-project-presentation'/backend.scope)
+        if args.command == 'open':
+            config = {k:getattr(args,k) for k in ('project','root','space','executor','supervisor','name','instructions','model','effort')}
+            options=None
+            if args.sem_faixa or args.faixa_abaixo or args.faixa_origem or args.motivo_sem_faixa:
+                options=dict(anchor=args.faixa_abaixo,origin=args.faixa_origem,without=args.sem_faixa,reason=args.motivo_sem_faixa)
+            if not args.apply and options is None:
+                result=dict(engine.plan(config),presentation_selection_required=True)
+            else:result=composite.open(config,options,apply=args.apply,rehydrate=args.rehydrate)
+        elif args.command == 'check':
+            backend.actor()
+            parent=engine._load(args.root,args.space)
+            child=composite.directory(parent['config'])
+            if child.exists() and any(p.name!='lock' for p in child.iterdir()):
+                result=composite.check(parent['config'])
+            else:result=dict(engine.check(dict(root=args.root,space=args.space)),panel_status='legacy_unmanaged',ready=False)
+        else: result = engine.ack(args.root,args.space,args.operation,args.sha256)
+        print(json.dumps(result,ensure_ascii=False))
+        return 3 if result.get('code') in ('unknown','started_unconfirmed') else 0
+    except OutcomeUnknown as exc:
+        print(json.dumps(dict(code='unknown',operation=exc.operation,retry=False)))
+        return 3
+    except (Refused, MessageError, OSError, ValueError, KeyError, TypeError, RuntimeError, sqlite3.Error) as exc:
+        print(json.dumps(dict(code='refused', reason=str(exc) if isinstance(exc,(Refused,MessageError)) else type(exc).__name__),ensure_ascii=False))
+        return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

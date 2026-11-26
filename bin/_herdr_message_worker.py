@@ -6,6 +6,7 @@ import time
 
 from _herdr_message_ledger import MessageError, human_duration, same_endpoint
 from _herdr_message_runtime import envelope, file_lock
+import _herdr_message_goal_delivery as goal_delivery
 
 
 def failure_text(req, last_wait=None):
@@ -164,10 +165,10 @@ class Worker:
                 db.defer(mid, 'recipient_has_open_request', now=now)
                 return
         destination = json.dumps(message['destination'], sort_keys=True, separators=(',', ':'), ensure_ascii=False)
-        # One refusal per destination per tick: other messages queued for the same
-        # endpoint reuse it instead of reading the same pane again.
         try:
             # Inside the guard: a reply recorded meanwhile makes defer/fail raise MessageError.
+            # One refusal per destination per tick: other messages queued for the same
+            # endpoint reuse it instead of reading the same pane again.
             if self._refused is not None and destination in self._refused:
                 self._refuse(mid, message, self._refused[destination], now, cached=True)
                 return
@@ -178,10 +179,23 @@ class Worker:
                         self._refused[destination] = reason
                     self._refuse(mid, message, reason, now)
                     return
+                reply_command = self.runtime.reply_command(db.directory, mid) if message['kind'] == 'request' and message['requires_reply'] else None
+                wire, decision = goal_delivery.prepare(message, message['destination'],
+                                                       envelope(message, reply_command, now), self.runtime)
+                if decision['armed']:
+                    # Repeat the normal composition/lifecycle guard after native reads.
+                    allowed, reason, _ = self.runtime.prepare(message['destination'])
+                    if not allowed:
+                        reason = reason or 'preflight_changed'
+                        if self._refused is not None:
+                            self._refused[destination] = reason
+                        self._refuse(mid, message, reason, self.clock())
+                        return
+                if message['kind'] == 'request' and message['requires_reply']:
+                    db.event(mid, 'goal_admission', self.clock(), json.dumps(decision, sort_keys=True))
                 token = db.begin(mid, now=self.clock())
                 # Intent is committed before the only externally effectful call.
-                reply_command = self.runtime.reply_command(db.directory, mid) if message['kind'] == 'request' and message['requires_reply'] else None
-                outcome, detail = self.runtime.submit(message['destination'], envelope(message, reply_command, now))
+                outcome, detail = self.runtime.submit(message['destination'], wire)
                 db.finish(mid, token, outcome, now=self.clock(), reason=detail)
         except MessageError:
             # If intent exists, preserving in_flight is deliberate: next exclusive

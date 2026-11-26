@@ -1,0 +1,15 @@
+[Unit]
+Description=Despertador dos spaces em observação
+OnFailure=herdr-spaces-wake-failure.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/Devs/herdr-mesh-tools
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=%h/Devs/herdr-mesh-tools/bin/herdr-spaces-wake --policy %h/.local/state/herdr-spaces-wake-observation/policy.json tick
+UMask=0077
+TimeoutStartSec=300
+MemoryMax=256M
+TasksMax=64
+Restart=no

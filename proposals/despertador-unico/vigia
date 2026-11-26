@@ -1,0 +1,29 @@
+#!/usr/bin/env python3
+"""Proposed replacement reader for cerebro/scripts/vigia; never invokes tick."""
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, str(Path.home() / 'Devs/herdr-mesh-tools/bin'))
+from _herdr_wake_view import project
+
+parser = argparse.ArgumentParser()
+parser.add_argument('--once', action='store_true')
+parser.add_argument('--state-dir', type=Path, default=Path.home() / '.local/state/herdr-spaces-wake-observation')
+args = parser.parse_args()
+while True:
+    value = project(args.state_dir)
+    summary = value.get('summary') or {}
+    print('\nDespertador — ' + value['reason'], flush=True)
+    print('Ciclos registrados: ' + str(summary.get('cycles', '?')), flush=True)
+    for row in summary.get('rows', []):
+        print(row.get('space', '?'), row.get('action', '?'), row.get('reason', '?'), flush=True)
+    result = subprocess.run(['systemctl', '--user', 'list-timers', '--all', '--no-pager',
+                             'herdr-spaces-wake.timer'], capture_output=True, text=True, timeout=5)
+    print(result.stdout if result.returncode == 0 else 'Próximo disparo indisponível', flush=True)
+    if args.once:
+        break
+    time.sleep(5)

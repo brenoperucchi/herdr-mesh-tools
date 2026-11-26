@@ -138,6 +138,21 @@ class BootstrapKindArgsTests(unittest.TestCase):
             modelo = _modelo_canonico(_modelo(args))
             self.assertIn(modelo, boot.ALLOWED_MODELS_BY_ROLE[papel])
 
+    def test_vigia_e_analysis_producer_nao_divergem_quando_coexistem(self):
+        """Achado r174/rev-2, P2: vigia (hospedagem) e analysis_producer (declaracao
+        do produtor da U10, options.analysis_producer) sao chaves distintas pro
+        mesmo papel. Hoje analysis_producer nao esta no bootstrap ativo (so no
+        candidato .herdr/u10-vigia-targets-20261117-1300/), entao este teste passa
+        vazio aqui -- mas trava qualquer adocao futura que junte as duas sem
+        reconciliar o nome."""
+        for space in boot.SPACES:
+            options = space[5] if len(space) > 5 and isinstance(space[5], dict) else {}
+            vigia = options.get("vigia")
+            producer = options.get("analysis_producer")
+            if vigia is not None and producer is not None:
+                self.assertEqual(vigia["name"], producer["name"],
+                                 f"{space[0]}: vigia.name diverge de analysis_producer.name")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -234,3 +234,81 @@ def test_late_proven_refusal_does_not_requeue_answered_work(ledger, kind):
     assert ledger.get(mid)['reason'] == 'superseded_by_reply'
     with pytest.raises(MessageError):
         ledger.begin(mid, now=107)
+
+
+def test_overdue_requests_uses_created_as_anchor_before_submission(ledger):
+    req = request(ledger)
+    assert ledger.overdue_requests(now=100 + 900, threshold=900) == []
+    overdue = ledger.overdue_requests(now=100 + 901, threshold=900)
+    assert [r['id'] for r in overdue] == [req['id']]
+    assert overdue[0]['reply_deadline'] is None
+    assert overdue[0]['overdue_seconds'] == pytest.approx(901)
+    assert overdue[0]['destination'] == endpoint('b')
+
+
+def test_overdue_requests_uses_reply_deadline_once_submitted(ledger):
+    req = request(ledger, reply_timeout=50)
+    token = ledger.begin(req['id'], now=101)
+    ledger.finish(req['id'], token, 'submitted', now=200)
+    # reply_deadline = 200 + 50 = 250; created (100) alone would already look overdue.
+    assert ledger.overdue_requests(now=250 + 900, threshold=900) == []
+    overdue = ledger.overdue_requests(now=250 + 901, threshold=900)
+    assert [r['id'] for r in overdue] == [req['id']]
+    assert overdue[0]['reply_deadline'] == 250
+
+
+def test_overdue_requests_excludes_requests_with_reply_recorded(ledger):
+    req = request(ledger)
+    ledger.reply(req['id'], endpoint('b'), 'Done', 'r', now=110)
+    assert ledger.overdue_requests(now=100 + 10_000, threshold=900) == []
+
+
+def test_overdue_requests_excludes_notices(ledger):
+    ledger.send(endpoint('a'), endpoint('b'), 'FYI', 'no reply needed', 'notice-k',
+               now=100, requires_reply=False)
+    assert ledger.overdue_requests(now=100 + 10_000, threshold=900) == []
+
+
+def test_overdue_requests_has_no_sender_subject_or_body(ledger):
+    request(ledger)
+    overdue = ledger.overdue_requests(now=100 + 10_000, threshold=900)
+    assert set(overdue[0].keys()) == {'id', 'destination', 'created', 'reply_deadline', 'overdue_seconds'}
+
+
+def test_overdue_requests_excludes_failed_delivery(ledger):
+    # r180/rev-2 observation: the CLI-level test already covers this; this one makes
+    # the ledger method's own contract explicit, independent of the CLI.
+    req = request(ledger)
+    ledger.fail(req['id'], 'delivery_deadline_exceeded', now=101)
+    assert ledger.overdue_requests(now=100 + 10_000, threshold=900) == []
+
+
+def test_open_readonly_refuses_when_state_dir_is_missing(tmp_path):
+    with pytest.raises(MessageError, match='ledger_not_initialized'):
+        Ledger.open_readonly(tmp_path / 'never-created', 'test-server')
+    assert not (tmp_path / 'never-created').exists()
+
+
+def test_open_readonly_serves_existing_data_and_rejects_writes(ledger):
+    import sqlite3
+    req = request(ledger)
+    ro = Ledger.open_readonly(ledger.directory, 'test-server')
+    try:
+        assert ro.status(req['id'])['id'] == req['id']
+        with pytest.raises(sqlite3.Error):
+            ro.db.execute("DELETE FROM messages")
+    finally:
+        ro.db.close()
+
+
+def test_open_readonly_does_not_misinterpret_reserved_uri_characters_in_path(tmp_path):
+    # r180/rev-1: a raw f'file:{path}?mode=ro' lets '?', '#' or '%' in the directory
+    # name inject connection parameters or redirect the open target entirely.
+    weird = tmp_path / 'weird?mode=memory&cache=shared&ignored=#frag%25'
+    with Ledger(weird, 'test-server') as seed:
+        seed.send(endpoint('a'), endpoint('b'), 'Build', 'x', 'k', now=0)
+    ro = Ledger.open_readonly(weird, 'test-server')
+    try:
+        assert ro.db.execute("SELECT count(*) FROM messages").fetchone()[0] == 1
+    finally:
+        ro.db.close()

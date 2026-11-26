@@ -1,0 +1,12 @@
+[Unit]
+Description=Ciclo único de observação dos spaces a cada cinco minutos
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+AccuracySec=1s
+Persistent=false
+Unit=herdr-spaces-wake.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,17 @@
+--- /home/brenoperucchi/cerebro/estudos/2026-11-06-painel-coordenador-mockup/painel-desenho-A.py
++++ /home/brenoperucchi/cerebro/estudos/2026-11-06-painel-coordenador-mockup/painel-desenho-A.py
+@@ -268,6 +268,14 @@
+         items, derr = P.decision_items(cfg.get('decisoes', str(P.CONFIG.parent / 'decisoes.json')))
+     except (OSError, ValueError, KeyError, TypeError) as e:
+         items, derr = None, []; warn('decisões', str(e))
++    if cfg.get('despertador_unico'):
++        try:
++            from wake_panel_adapter import decision_items as wake_decisions
++            wake_items = wake_decisions(cfg['despertador_unico'])
++            known = {item['id'] for item in items or []}
++            items = (items or []) + [item for item in wake_items if item['id'] not in known]
++        except Exception as error:
++            warn('despertador', str(error))
+     # Mesma ordem do painel de tarefas: perguntas agrupadas pelo space, na ordem do cadastro.
+     order = {}
+     for _n, _sp in enumerate(spaces):

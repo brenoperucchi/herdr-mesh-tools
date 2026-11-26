@@ -1,0 +1,8 @@
+[Unit]
+Description=Registrar falha do ciclo do despertador
+
+[Service]
+Type=oneshot
+ExecStart=%h/Devs/herdr-mesh-tools/bin/herdr-spaces-wake report-failure
+UMask=0077
+TimeoutStartSec=10

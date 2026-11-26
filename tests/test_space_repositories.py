@@ -302,3 +302,44 @@ def test_catalog_keeps_healthy_entries_when_one_configuration_is_invalid(home,mo
     data=json.loads(capsys.readouterr().out)
     assert data[0]['label']=='bad' and data[0]['error']
     assert data[1]['label']=='good' and not data[1].get('error')
+
+
+def test_add_space_role_options_are_explicit_and_preserve_repositories(home):
+    add=load('herdr-add-space')
+    options=add.role_options('lab','claude',True)
+    assert options=={'supervisor': {'name':'lab-sup','kind':'claude'}, 'global_coordinator':'coordenador'}
+    source=add.render_entry('lab',str(home/'base'),'lab','codex','claude','',
+                            options=options,additional_repositories=[str(home/'other')])
+    tree=ast.parse('HOME='+repr(str(home))+'\nEXEC_ARGS=[]\nEXEC_ARGS_CODEX=[]\nSCOUT_ARGS=[]\nSCOUT_ARGS_CLAUDE=[]\nSPACES=[\n'+source+']')
+    values={};exec(compile(tree,'<fixture>','exec'),values)
+    opts=values['SPACES'][0][5]
+    assert opts['supervisor']==options['supervisor']
+    assert opts['additional_repositories']==[str(home/'other')]
+    assert add.role_options('lab',None,False)=={}
+
+
+def test_invalid_supervisor_preference_or_name_rejected_before_registration(home):
+    add=load('herdr-add-space')
+    with pytest.raises(ValueError):add.role_options('x'*30,'codex',True)
+    with pytest.raises(ValueError):add.role_options('lab','bad kind',True)
+    with pytest.raises(ValueError):add.role_options('lab','codex',False)
+
+
+def test_add_space_cli_dry_run_declares_supervisor_without_starting(home,monkeypatch,capsys):
+    from types import SimpleNamespace
+    add=load('herdr-add-space')
+    bootstrap=home/'bootstrap';bootstrap.write_text('SPACES = []\n')
+    project=home/'project';project.mkdir()
+    monkeypatch.setattr(add,'BOOTSTRAP',str(bootstrap))
+    monkeypatch.setattr(add,'categorias_validas',lambda:['test'])
+    monkeypatch.setattr(add,'foco_do_guardian',lambda:[])
+    monkeypatch.setattr(add,'run',lambda *args:SimpleNamespace(returncode=0,stdout='{}'))
+    commands=[]
+    monkeypatch.setattr(add.subprocess,'run',lambda args,**kw:commands.append(args) or SimpleNamespace(returncode=0))
+    monkeypatch.setattr(sys,'argv',['herdr-add-space','Lab',str(project),'--slug','lab',
+                                    '--supervisor-kind','claude','--dry-run'])
+    assert add.main()==0
+    out=capsys.readouterr().out
+    assert "'name': 'lab-sup'" in out and '"global_coordinator": \'coordenador\'' in out
+    assert bootstrap.read_text()=='SPACES = []\n'
+    assert len(commands)==1 and commands[0][-1]=='--dry-run'

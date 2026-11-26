@@ -113,6 +113,56 @@ class DecidirTests(unittest.TestCase):
         self.assertIn("nao e rascunho", detalhe)
 
 
+class LinhaInterrompidaHistoricaTests(unittest.TestCase):
+    def classe(self, screen):
+        with mock.patch.object(core.subprocess, "run", side_effect=_fake_run(screen)):
+            return core.classify_composition("wQ:pP")[0]
+
+    def suspeito(self, screen, **kw):
+        with mock.patch.object(core.subprocess, "run", side_effect=_fake_run(screen)):
+            return core.pane_looks_busy_with_human_input("wQ:pP", **kw)[0]
+
+    def test_interrupcao_exata_na_caixa_normal_vazia(self):
+        screen="  ⎿ \u00a0Interrupted · What should Claude do instead?\n──────────────────\n❯\n──────────────────\n  ⏸ manual mode on\n"
+        self.assertEqual(self.classe(screen), "vazia")
+        self.assertFalse(self.suspeito(screen))
+        self.assertFalse(self.suspeito(screen, check_composition=False))
+
+    def test_rascunho_apos_linha_historica_permanece_bloqueado(self):
+        screen="  ⎿ Interrupted · What should Claude do instead?\n❯ texto humano\n"
+        with mock.patch.object(core.subprocess, "run", side_effect=_fake_run(screen, "❯ texto humano")):
+            self.assertEqual(core.classify_composition("wQ:pP")[0], "humano")
+
+    def test_marcador_sem_linha_exata_permanece_bloqueado(self):
+        for line in ("What should Claude do instead?", "What should Claude do instead?\n❯ Yes\n● item", "⎿ Interrupted · What should Claude do instead? more"):
+            with self.subTest(line=line):
+                self.assertEqual(self.classe(line+"\n❯\n"), "dialogo")
+                self.assertTrue(self.suspeito(line+"\n❯\n",check_composition=False))
+
+    def test_linha_historica_nao_oculta_segundo_marcador_ativo(self):
+        screen="  ⎿ Interrupted · What should Claude do instead?\nWhat should Claude do instead?\n❯\n"
+        self.assertEqual(self.classe(screen), "dialogo")
+        self.assertTrue(self.suspeito(screen, check_composition=False))
+
+    def test_variantes_parecidas_nao_sao_isentas(self):
+        for line in ("Interrupted · What should Claude do instead?", "⎿ What should Claude do instead?", "⎿ Interrupted · What should Claude do instead? extra", "⎿Interrupted·What should Claude do instead?", "⎿ INTERRUPTED · WHAT SHOULD CLAUDE DO INSTEAD?"):
+            with self.subTest(line=line):
+                self.assertEqual(self.classe(line+"\n❯\n"), "dialogo")
+                self.assertTrue(self.suspeito(line+"\n❯\n", check_composition=False))
+
+    def test_linha_historica_nao_libera_opcoes_na_rota_headless(self):
+        screen="  ⎿ Interrupted · What should Claude do instead?\n❯ 1. Yes\n  2. No\n"
+        self.assertTrue(self.suspeito(screen, check_composition=False))
+
+    def test_linha_historica_nao_libera_entrada_ambigua_headless(self):
+        screen="  ⎿ Interrupted · What should Claude do instead?\n❯ Yes\n"
+        self.assertTrue(self.suspeito(screen, check_composition=False))
+
+    def test_linha_historica_nao_oculta_dialogo_distinto(self):
+        screen="  ⎿ Interrupted · What should Claude do instead?\nDo you trust the contents of this directory?\n❯ 1. Yes\n"
+        self.assertEqual(self.classe(screen), "dialogo")
+        self.assertTrue(self.suspeito(screen))
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -1,0 +1,4 @@
+# Optional, observed/tested versions. No automatic installation.
+# Without both libraries the renderer uses its declared ASCII-safe fallback.
+wcwidth==0.9.3
+regex==2026.9.29
