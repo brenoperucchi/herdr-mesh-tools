@@ -81,10 +81,9 @@ def main():
                "tipo_caixa": tipo, "texto": texto, "status": core.effective_status(info),
                "detalhe": detalhe}
         if tipo == "dialogo" and core.BG_SELECTOR_MOTIVO in detalhe:
-            # Stable markers for consumers (the vigia keyed on code 1 + "● main"). `dialog_kind` is the English
-            # technical name (project rule); `subtipo` is kept as the transition alias agreed with the vigia owner.
+            # Stable marker for consumers (the vigia used to key on code 1 + "● main"). The transition alias
+            # `subtipo` was removed on 2026-11-27 after the vigia owner confirmed the collector reads only `dialog_kind`.
             doc["dialog_kind"] = "background_agent_selector"
-            doc["subtipo"] = "seletor_agentes"
         print(json.dumps(doc, ensure_ascii=False))
     else:
         print(f"{rotulo}: {detalhe}")

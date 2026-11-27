@@ -220,10 +220,11 @@ class SubtipoJsonTests(unittest.TestCase):
                 mod.main()
         return json.loads(buf.getvalue())
 
-    def test_selector_json_has_subtipo_and_code_2(self):
+    def test_selector_json_has_dialog_kind_and_code_2(self):
         d = self._json(REAL_SELECTOR)
-        self.assertEqual((d["codigo"], d["tipo_caixa"], d.get("subtipo")), (2, "dialogo", "seletor_agentes"))
-        self.assertEqual(d.get("dialog_kind"), "background_agent_selector")
+        self.assertEqual((d["codigo"], d["tipo_caixa"], d.get("dialog_kind")),
+                         (2, "dialogo", "background_agent_selector"))
+        self.assertNotIn("subtipo", d)  # transition alias removed on 2026-11-27
 
     def test_other_cases_have_no_subtipo(self):
         d = self._json(EMPTY_BOX_NO_SELECTOR)
