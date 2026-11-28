@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""herdr-ordem: ordem do Breno dada no console, entregue ao agent como turno de usuario marcado.
+
+  herdr-ordem [--espera SEG] <agent> "texto literal"     emite e entrega
+  herdr-ordem reentregar <id> [--espera SEG] [--confirmo-nao-chegou SEQ]   tenta de novo (retida; ou incerta, informando o seq da tentativa que voce viu)
+  herdr-ordem verify <id> [--json]                       o destinatario confere se a ordem existe de verdade
+  herdr-ordem pendentes                                  ordens emitidas sem entrega
+
+So roda num terminal interativo fora de pane de agent. Nao ha --interromper nesta fatia.
+Limite: mesmo usuario Unix, sem prova forte (ver docs/proposta-herdr-ordem.md).
+"""
+import argparse
+import contextlib
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _herdr_dispatch as core  # noqa: E402
+import _herdr_ordem as ordem  # noqa: E402
+from _herdr_message_ledger import MessageError  # noqa: E402
+from _herdr_message_runtime import file_lock  # noqa: E402
+from _herdr_physical_lock import physical_lock  # noqa: E402
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+CLI_TIMEOUT = 30
+
+
+def herdr_argv(*args):
+    # Mesma rota (--session) da guarda do can-send: prova, guarda e envio falam com o mesmo servidor.
+    return core.herdr_argv(*args)
+
+
+def herdr_api(*args):
+    out = subprocess.run(herdr_argv(*args), capture_output=True, text=True, timeout=CLI_TIMEOUT)
+    if out.returncode != 0:
+        raise ordem.OrdemError(f"herdr {' '.join(args[:2])}: {out.stderr.strip() or out.stdout.strip()}")
+    try:
+        return json.loads(out.stdout)["result"]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise ordem.OrdemError(f"herdr {' '.join(args[:2])}: resposta ilegivel") from exc
+
+
+def can_send(agent):
+    r = subprocess.run([sys.executable, os.path.join(HERE, "herdr-can-send"), agent, "--allow-working", "--json"],
+                       capture_output=True, text=True, timeout=CLI_TIMEOUT)
+    try:
+        doc = json.loads(r.stdout)
+    except ValueError:
+        return 4, {}
+    return r.returncode, doc if isinstance(doc, dict) else {}
+
+
+def resolve(agent):
+    return herdr_api("agent", "get", agent)["agent"]
+
+
+def prompt(pane_id, text, target):
+    """('accepted', ..) so com recibo agent_prompted do mesmo vinculo (pane, workspace, sessao).
+
+    'rejected' so para codigos de recusa comprovadamente anteriores a entrada (ordem.SAFE_REFUSALS); o resto e 'unknown'.
+    """
+    try:
+        r = subprocess.run(herdr_argv("agent", "prompt", pane_id, text), capture_output=True, text=True,
+                           timeout=CLI_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return "unknown", "timeout"
+    try:
+        data = json.loads(r.stdout if r.returncode == 0 else (r.stderr or r.stdout))
+    except ValueError:
+        return "unknown", "recibo ilegivel"
+    if r.returncode:
+        error = data.get("error") if isinstance(data, dict) else None
+        code = error.get("code") if isinstance(error, dict) else None
+        if isinstance(code, str) and code in ordem.SAFE_REFUSALS:
+            return "rejected", code
+        return "unknown", code if isinstance(code, str) else "saida nao zero sem erro"
+    result = data.get("result") if isinstance(data, dict) else None
+    agent = result.get("agent") if isinstance(result, dict) else None
+    if isinstance(result, dict) and result.get("type") == "agent_prompted" and isinstance(agent, dict) \
+            and ordem.same_target(target, agent):
+        return "accepted", None
+    return "unknown", "recibo sem agent_prompted do mesmo vinculo"
+
+
+@contextlib.contextmanager
+def reservation(info):
+    """Mesma reserva por pane que o herdr-message usa (arquivo + trava fisica); ocupada recusa sem esperar."""
+    directory = Path(tempfile.gettempdir()) / "herdr-dispatch-locks"
+    stack = contextlib.ExitStack()
+    try:  # so a ENTRADA das travas vira erro de reserva; o corpo propaga o que levantar
+        directory.mkdir(mode=0o700, exist_ok=True)
+        st = directory.lstat()
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+            raise ordem.OrdemError("reserva indisponivel: diretorio inseguro")
+        key = core._lock_component(info["workspace_id"]) + "-" + core._lock_component(info["name"])
+        try:
+            stack.enter_context(file_lock(directory / (key + ".lock")))
+            stack.enter_context(physical_lock(directory, info["pane_id"]))
+        except MessageError as exc:
+            raise ordem.ReservationBusy(f"reserva ocupada: {exc}") from exc
+    except (OSError, KeyError) as exc:
+        stack.close()
+        raise ordem.OrdemError("reserva indisponivel") from exc
+    except BaseException:
+        stack.close()
+        raise
+    with stack:
+        yield
+
+
+def caller_identity():
+    """(nome, vinculo) do agent em cujo pane o comando roda, ou (None, None) no console. Falha de leitura propaga."""
+    chain = ordem.ancestors()
+    pane = ordem.caller_agent_pane(herdr_api, chain)
+    if pane is None:
+        return None, None
+    for a in herdr_api("agent", "list").get("agents", []):
+        if a.get("pane_id") == pane:
+            session = a.get("agent_session")
+            return a.get("name"), {"pane_id": a.get("pane_id"), "workspace_id": a.get("workspace_id"),
+                                   "terminal_id": a.get("terminal_id"),
+                                   "session": session.get("value") if isinstance(session, dict) else None}
+    raise ordem.OrdemError("agent do chamador nao identificado")
+
+
+def cmd_send(args):
+    base = ordem.state_dir()
+    ordem.validate_text(args.texto)
+    target = ordem.target_record(resolve(args.agent))
+    if not target["name"] or not target["pane_id"]:
+        raise ordem.OrdemError("alvo nao resolvido")
+    oid, path = ordem.issue(base, target, args.texto, prove=lambda: ordem.prove_origin(herdr_api),
+                            ask=lambda: ordem.challenge(lambda: input(), lambda s: print(s, end="", flush=True)))
+    receipt = ordem.deliver(base, oid, target, ordem.delivered_text(oid, path, args.texto),
+                            can_send, resolve, prompt, wait=args.espera, reserve=reservation)
+    receipt["file"] = path
+    return receipt
+
+
+def cmd_redeliver(args):
+    base = ordem.state_dir()
+    entries = ordem.read_entries(base)
+    ordem.verify_chain(entries)
+    issued, events = ordem.events_of(entries, args.id)
+    if issued is None:
+        raise ordem.OrdemError("ordem nao encontrada")
+    ordem.prove_origin(herdr_api)
+    if args.confirmo_nao_chegou is not None:
+        # vinculo e rota conferidos ANTES de gravar qualquer confirmacao; a tentativa e a que o operador informou
+        if not ordem.same_target(issued["target"], resolve(issued["target"]["name"])):
+            raise ordem.OrdemError("o agent ou a rota nao e o da emissao; nada foi alterado. Confirme do mesmo servidor "
+                                   "ou emita uma ordem nova")
+        print(f"Confirmando que a tentativa seq {args.confirmo_nao_chegou} NAO chegou ao pane.")
+    ordem.challenge(lambda: input(), lambda s: print(s, end="", flush=True))
+    if args.confirmo_nao_chegou is not None:
+        ordem.confirm_not_arrived(base, args.id, args.confirmo_nao_chegou, by={"pid": os.getpid()},
+                                  still_bound=lambda: ordem.same_target(issued["target"], resolve(issued["target"]["name"])))
+    data = ordem.verify(base, args.id, record=False)
+    return ordem.deliver(base, args.id, issued["target"],
+                         ordem.delivered_text(args.id, data["file"], data["text"]),
+                         can_send, resolve, prompt, wait=args.espera, reserve=reservation)
+
+
+def cmd_verify(args):
+    name, info = caller_identity()
+    return ordem.verify(ordem.state_dir(), args.id, caller_agent=name, caller_info=info,
+                        by={"pid": os.getpid(), "pane": os.environ.get("HERDR_PANE_ID")})
+
+
+def cmd_pending(args):
+    return {"pending": ordem.pending(ordem.state_dir())}
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = None
+    if argv and argv[0] in ("reentregar", "verify", "pendentes"):
+        sub = argv.pop(0)
+    if sub == "reentregar":
+        p.add_argument("id"); p.add_argument("--espera", type=int, default=0)
+        p.add_argument("--confirmo-nao-chegou", type=int, metavar="SEQ")
+        fn = cmd_redeliver
+    elif sub == "verify":
+        p.add_argument("id"); p.add_argument("--json", action="store_true")
+        fn = cmd_verify
+    elif sub == "pendentes":
+        fn = cmd_pending
+    else:
+        p.add_argument("agent"); p.add_argument("texto"); p.add_argument("--espera", type=int, default=0)
+        fn = cmd_send
+    args = p.parse_args(argv)
+    try:
+        resultado = fn(args)
+    except ordem.OrdemError as exc:
+        print(json.dumps({"receipt": "refused", "reason": str(exc)}, ensure_ascii=False))
+        return 2
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(json.dumps({"receipt": "refused", "reason": f"falha operacional: {exc}"}, ensure_ascii=False))
+        return 4
+    print(json.dumps(resultado, ensure_ascii=False, indent=2))
+    if sub == "verify":
+        return 5 if resultado.get("target_matches") is False else 0
+    return 0 if sub == "pendentes" or resultado.get("receipt") == "submitted" else 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())
