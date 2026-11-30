@@ -181,6 +181,43 @@ class AgentRestoreTests(unittest.TestCase):
             agents, "wR", "wR:t1", ["foo-rev-1", "foo-rev-2"], set()
         ))
 
+    def test_settle_false_registers_without_waiting_for_the_role_turn(self):
+        """llm-gateway-77: o 2o revisor nao pode esperar o turno de reforco do 1o."""
+        booted = {"value": False}
+        ticks = {"n": 0}
+
+        def get(name):
+            if not booted["value"]:
+                raise RuntimeError(f"agent target {name}: agent_not_found")
+            return self._info(name, status="working")  # nunca assenta
+
+        def run(command, **kwargs):
+            booted["value"] = True
+            return subprocess.CompletedProcess(command, 0, stdout="ok\n", stderr="")
+
+        def clock():
+            ticks["n"] += 1
+            return ticks["n"] * 100.0  # estoura qualquer prazo em poucas leituras
+
+        with mock.patch.object(self.core, "get_agent_info", side_effect=get), \
+             mock.patch.object(self.core.subprocess, "run", side_effect=run), \
+             mock.patch.object(self.core.time, "sleep"), \
+             mock.patch.object(self.core.time, "monotonic", side_effect=clock):
+            result = self.core.ensure_required_agents(
+                "homehub", self.tmpdir.name, ["homehub-rev-1"], selected_only=True, settle=False)
+            self.assertEqual(result["restored"], ["homehub-rev-1"])
+            booted["value"] = False
+            gone = {"first": True}
+            def get2(name):
+                if gone["first"]:
+                    gone["first"] = False
+                    raise RuntimeError(f"agent target {name}: agent_not_found")
+                return self._info(name, status="working")
+            with mock.patch.object(self.core, "get_agent_info", side_effect=get2), \
+                 self.assertRaises(self.core.AgentRestoreError):  # o padrao continua esperando idle/done
+                self.core.ensure_required_agents(
+                    "homehub", self.tmpdir.name, ["homehub-rev-1"], selected_only=True)
+
 
 if __name__ == "__main__":
     unittest.main()

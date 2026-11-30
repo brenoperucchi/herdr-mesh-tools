@@ -373,6 +373,16 @@ class WaitQuiescent(unittest.TestCase):
         got = self._run([{"agent_status": "idle", "state_change_seq": 5}] * 20)
         self.assertEqual(got["state_change_seq"], 5)
 
+    def test_blocked_after_recovery_keeps_the_pane_diagnostic(self):
+        import _herdr_dispatch as real
+        import _herdr_startup as startup
+        blocked = {"agent_status": "blocked", "state_change_seq": 3, "pane_id": "w:p2", "agent": "claude"}
+        with mock.patch.object(startup, "blocked_diagnostic", return_value="w:p2: diálogo de confiança Claude; nenhuma tecla enviada.\nNo, exit"):
+            with self.assertRaises(real.AgentRestoreError) as ctx:
+                self._run([blocked] * 5)
+        self.assertIn("w:p2", str(ctx.exception))
+        self.assertIn("No, exit", str(ctx.exception))
+
     def test_never_settling_agent_raises_instead_of_dispatching(self):
         import _herdr_dispatch as real
         n = iter(range(10000))

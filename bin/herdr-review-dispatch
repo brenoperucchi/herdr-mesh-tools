@@ -348,6 +348,13 @@ def review_candidate(name, cwd):
 
 
 def main():
+    # Com stdout redirecionado (log de rodada em segundo plano) o Python poe o buffer em blocos e o log fica vazio
+    # durante a recuperacao dos revisores (achado llm-gateway-77, 30/11): linha a linha, sempre.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(line_buffering=True)
+        except (AttributeError, ValueError):
+            pass
     ap = argparse.ArgumentParser()
     ap.add_argument("slug")
     ap.add_argument("--repo", default=None, help="raiz Git alvo cadastrada no space")
@@ -541,15 +548,29 @@ def run(args, scope):
             print(f"erro: {exc}", file=sys.stderr)
             sys.exit(1)
     else:
+        print(f"preparando revisores: {', '.join(required_names)} (recuperação e atestação podem levar alguns minutos)")
+        # Fase 1: recupera TODOS os papéis ausentes antes de qualquer atestação. Antes, o rev-2 só começava a subir
+        # depois que o rev-1 terminava o turno de atestação (llm-gateway-77: ~1,5 min de espera sem sinal).
+        # Falha continua isolada por destinatário.
+        restore_errors = {}
         for name in required_names:
             try:
                 agent_restore[name] = core.ensure_required_agents(args.slug, agent_root, [name], selected_only=True,
+                                                                 settle=False,
                                                                  **({"review_repo": cwd} if scope else {}))
+                if agent_restore[name] and agent_restore[name].get("restored"):
+                    print(f"revisor {name}: recuperado (bootstrap concluído)")
+            except RuntimeError as exc:
+                restore_errors[name] = str(exc)
+        for name in required_names:
+            try:
+                if name in restore_errors:
+                    raise RuntimeError(restore_errors[name])
                 # Codex reciclado volta sem sessão nativa até o primeiro turno (cerebro-195,
                 # lastro-rust-280): faz o aperto de mão uma vez em vez de recusar o revisor.
                 if agent_restore[name] and agent_restore[name].get("restored"):
                     # Recem-restaurado: espera o turno de boot assentar antes do snapshot.
-                    core.wait_quiescent(name)
+                    core.wait_quiescent(name, timeout_s=core.AGENT_RESTORE_TIMEOUT_S)
                 review_handshake.ensure_session(
                     name, agent_root, args.slug,
                     [n for n in (f"{args.slug}-exec", rev_name, rev2_name) if n != name],
@@ -560,8 +581,10 @@ def run(args, scope):
                 if core.effective_status(info) not in ("idle", "done"):
                     raise RuntimeError(f"estado não enviável: {core.effective_status(info)}")
                 validated_info[name] = info
+                print(f"revisor {name}: pronto")
             except RuntimeError as exc:
                 unavailable[name] = str(exc)
+                print(f"revisor {name}: indisponível ({exc})")
 
     if not args.verify and not validated_info:
         print("erro: nenhum revisor disponível; nada foi disparado: "

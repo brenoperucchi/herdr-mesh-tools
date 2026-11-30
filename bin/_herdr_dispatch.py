@@ -299,7 +299,9 @@ def wait_quiescent(name, *, quiet_s=4.0, timeout_s=120, sleep=time.sleep, monoto
         else:
             stable_since, seq = None, None
             if status == "blocked":
-                raise AgentRestoreError(f"agent '{name}' ficou blocked ao estabilizar após a recuperação")
+                import _herdr_startup as startup
+                raise AgentRestoreError(f"agent '{name}' ficou blocked ao estabilizar após a recuperação; "
+                                        + startup.blocked_diagnostic(_group_runtime(), info))
         if monotonic() >= deadline:
             raise AgentRestoreError(f"agent '{name}' não estabilizou em idle em {timeout_s}s após a recuperação")
         sleep(0.5)
@@ -350,6 +352,20 @@ def _wait_restored_agent(name, timeout_s=AGENT_RESTORE_TIMEOUT_S, *, startup_con
         time.sleep(0.5)
 
 
+def _wait_registered(name, timeout_s=AGENT_RESTORE_TIMEOUT_S):
+    """Espera so o registro do agent recem-criado no Herdr, sem esperar idle/done."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            return get_agent_info(name)
+        except RuntimeError as exc:
+            if not _is_agent_not_found(exc):
+                raise AgentRestoreError(f"não consegui observar '{name}' após a recuperação automática: {exc}") from exc
+            if time.monotonic() >= deadline:
+                raise AgentRestoreError(f"agent '{name}' não reapareceu após a recuperação automática: {exc}") from exc
+            time.sleep(0.5)
+
+
 @contextmanager
 def _agent_restore_lock(slug):
     """Serializa recuperações do mesmo space neste host.
@@ -373,7 +389,7 @@ def _agent_restore_lock(slug):
             os.close(fd)
 
 
-def ensure_required_agents(slug, cwd, required_names, *, selected_only=False, review_repo=None):
+def ensure_required_agents(slug, cwd, required_names, *, selected_only=False, review_repo=None, settle=True):
     """Serializa e executa a recuperação de papéis obrigatórios ausentes."""
     group = review_groups.get_group(slug)
     if group is not None:
@@ -383,10 +399,10 @@ def ensure_required_agents(slug, cwd, required_names, *, selected_only=False, re
         except RuntimeError as exc:
             raise AgentRestoreError(str(exc)) from exc
     with _agent_restore_lock(slug):
-        return _ensure_required_agents_locked(slug, cwd, required_names, selected_only=selected_only, review_repo=review_repo)
+        return _ensure_required_agents_locked(slug, cwd, required_names, selected_only=selected_only, review_repo=review_repo, settle=settle)
 
 
-def _ensure_required_agents_locked(slug, cwd, required_names, *, selected_only=False, review_repo=None):
+def _ensure_required_agents_locked(slug, cwd, required_names, *, selected_only=False, review_repo=None, settle=True):
     """Garante que os papéis obrigatórios existem antes de criar uma rodada.
 
     A tabela única de ``herdr-bootstrap`` é a fonte dos perfis usados quando
@@ -482,7 +498,9 @@ def _ensure_required_agents_locked(slug, cwd, required_names, *, selected_only=F
             # The bootstrap may return before Herdr registers the new name;
             # let the bounded retry observe it instead of failing on an
             # eager lookup that defeats _wait_restored_agent.
-            info = _wait_restored_agent(name)
+            # settle=False: so confirma o registro; quem chama espera o assentamento depois de recuperar os
+            # outros papeis (llm-gateway-77: o 2o revisor nao pode esperar o turno de reforco do 1o).
+            info = _wait_restored_agent(name) if settle else _wait_registered(name)
             result["restored"].append(name)
             observed[name] = info
             continue

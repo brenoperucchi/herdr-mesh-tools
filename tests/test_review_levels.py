@@ -475,3 +475,44 @@ def test_the_wake_runs_after_the_space_reservation_is_released(cli, monkeypatch)
     monkeypatch.setattr(mod.review_wake, "wake_round", fake_wake_round)
     code, _metrics = run('--nivel', '2')
     assert code == 0 and state["calls"] == 1 and state["open_at_wake"] is False
+
+
+def test_all_missing_roles_are_restored_before_any_attestation(cli, monkeypatch):
+    """llm-gateway-77: o rev-2 so subia depois da atestacao do rev-1. Recuperar todos antes de atestar."""
+    mod, states, sent, restored, run, _ = cli
+    states.clear()
+    events = []
+    real_restore = mod.core.ensure_required_agents
+
+    def restore(slug, cwd, names, **kw):
+        events.append(('restore', names[0], kw.get('settle')))
+        return real_restore(slug, cwd, names, **kw)
+    monkeypatch.setattr(mod.core, 'ensure_required_agents', restore)
+    monkeypatch.setattr(mod.review_handshake, 'ensure_session',
+                        lambda name, *a, **k: events.append(('attest', name)))
+    code, _ = run()
+    assert code == 0 and len(sent) == 2
+    assert events == [('restore', 'sample-rev-1', False), ('restore', 'sample-rev-2', False),
+                      ('attest', 'sample-rev-1'), ('attest', 'sample-rev-2')]
+
+
+def test_restore_failure_stays_isolated_per_reviewer(cli, monkeypatch):
+    mod, states, sent, restored, run, _ = cli
+    states.pop('sample-rev-2')
+    def restore(slug, cwd, names, **kw):
+        if names == ['sample-rev-2']:
+            raise mod.core.AgentRestoreError('bootstrap quebrou')
+        return {'restored': []}
+    monkeypatch.setattr(mod.core, 'ensure_required_agents', restore)
+    code, metrics = run()
+    assert sent == ['sample-rev-1'] and code == 3
+    assert metrics['review_status'] == 'parcial'
+
+
+def test_progress_is_visible_while_redirected_and_stdout_is_line_buffered(cli, capsys):
+    _, _, _, _, run, _ = cli
+    run()
+    assert sys.stdout.line_buffering is True  # sem o reconfigure o log redirecionado fica vazio ate o fim
+    out = capsys.readouterr().out
+    assert 'preparando revisores: sample-rev-1, sample-rev-2' in out
+    assert 'revisor sample-rev-1: pronto' in out and 'revisor sample-rev-2: pronto' in out
