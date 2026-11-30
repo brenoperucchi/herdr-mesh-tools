@@ -103,7 +103,7 @@ nem de outra forma): o único entregável é o `answer.md` desta pasta.
 SCOUT_ESCALATION_NOTE = """## Terceira análise automática pelo scout
 
 Você é o scout consultado automaticamente pelo `{exec_name}` quando, depois
-de no máximo seis rodadas de correção de `rev-1`/`rev-2`, ele julgar necessária
+de seis rodadas de revisão por entrega de `rev-1`/`rev-2` (Regra 4 das regras motrizes), ele julgar necessária
 uma análise adicional. Esta chamada não precisa de autorização prévia do Breno e não é uma terceira rodada de correção dos revisores. Analise apenas a
 pergunta e o material fornecido, e escreva a resposta em `answer.md` para o
 `-exec`.

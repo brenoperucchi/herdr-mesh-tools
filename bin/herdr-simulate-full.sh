@@ -8,8 +8,8 @@
 # das rodadas de correção, reproduzindo a política do fluxo real.
 #
 # As duas rodadas aqui são só o cenário fixo desta simulação, não o limite da
-# política: o limite real é de 6 rodadas de correção antes da terceira análise
-# do scout (ver skills/herdr-review/SKILL.md).
+# política: o limite real é de 6 rodadas de revisão por entrega (Regra 4) antes da
+# terceira análise do scout (ver skills/herdr-review/SKILL.md).
 set -Eeuo pipefail
 
 usage() {

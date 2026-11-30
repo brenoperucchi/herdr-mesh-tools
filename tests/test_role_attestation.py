@@ -68,7 +68,8 @@ class RoleAttestationTests(unittest.TestCase):
 
         for required in (
             self.core.EXEC_HYDRATION_MARKER,
-            "no máximo seis rodadas de correção",
+            "seis rodadas de revisão por entrega",
+            "Regra 4 das regras",
             "herdr-ask --reviewer scout",
             "sem pedir autorização prévia ao Breno",
             "devolve somente para este exec",

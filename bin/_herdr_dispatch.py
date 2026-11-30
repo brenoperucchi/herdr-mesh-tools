@@ -849,11 +849,16 @@ Este aviso vale para ambos os revisores e deve ser repetido na próxima rodada.
 
 Política de escalonamento que o exec deve aplicar ao ciclo de revisão:
 
-5. O fluxo normal usa `rev-1` e `rev-2`, com no máximo seis rodadas de
-   correção. Se depois delas você julgar necessária uma análise adicional,
-   chame automaticamente `herdr-ask --reviewer scout`; isso é a terceira
-   análise do ciclo, não uma terceira rodada de correção dos revisores, e não
-   exige autorização prévia do Breno.
+5. O fluxo normal usa `rev-1` e `rev-2`, com seis rodadas de revisão por
+   entrega (objetivo declarado no campo `entrega` do `estado.json`), não por
+   sub-unidade. A rodada 6 é a última: o que sobrar vai ao scout, com uma
+   pergunta focada, e ele decide o destino de cada achado restante (bloqueia
+   ou vai para a ficha), sem decidir pelo space. Só bloqueia o que a Regra 4
+   das regras motrizes define: perda de dado, perda de dinheiro, falha de
+   segurança, perda ou consumo indevido de alerta.
+   A chamada ao scout é `herdr-ask --reviewer scout`; isso é a terceira
+   análise do ciclo, não uma sétima rodada dos revisores, e não exige
+   autorização prévia do Breno.
 6. O dispatcher entrega a dúvida ao scout existente sem reset automático. Se
    uma fronteira limpa for necessária, o exec usa `herdr-swap` com handoff;
    `herdr-context-watch` mede o contexto somente em leitura.
@@ -1047,7 +1052,13 @@ Hidratação da política de escalonamento — {EXEC_HYDRATION_MARKER}
 As skills compartilhadas foram atualizadas; releia, em modo read-only,
 `skills/herdr/SKILL.md`, `skills/herdr-review/SKILL.md` e
 `skills/herdr-ask/SKILL.md` no projeto de ferramentas. A regra operacional é:
-`rev-1` e `rev-2` têm no máximo seis rodadas de correção. Se depois delas este
+`rev-1` e `rev-2` têm seis rodadas de revisão por entrega (objetivo declarado
+no campo `entrega` do `estado.json`), não por sub-unidade; a rodada 6 é a
+última e o que sobrar vai ao scout, com uma pergunta focada; ele decide o
+destino de cada achado restante (bloqueia ou vai para a ficha), sem decidir
+pelo space. Só bloqueia o que a Regra 4 das regras motrizes define: perda de
+dado, perda de dinheiro, falha de segurança, perda ou consumo indevido de
+alerta. Se depois delas este
 exec julgar necessária uma análise adicional, chama automaticamente
 `herdr-ask --reviewer scout`, sem pedir autorização prévia ao Breno. O
 dispatcher não limpa nem reseta revisores automaticamente: preserve o modelo e
