@@ -70,6 +70,8 @@ class RoleAttestationTests(unittest.TestCase):
             self.core.EXEC_HYDRATION_MARKER,
             "seis rodadas de revisão por entrega",
             "Regra 4 das regras",
+            "depois\nda rodada 6 da entrega a resposta dele é a decisão",
+            "campo `delivery` do `estado.json`",
             "herdr-ask --reviewer scout",
             "sem pedir autorização prévia ao Breno",
             "devolve somente para este exec",

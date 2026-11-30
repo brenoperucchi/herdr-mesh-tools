@@ -850,7 +850,7 @@ Este aviso vale para ambos os revisores e deve ser repetido na próxima rodada.
 Política de escalonamento que o exec deve aplicar ao ciclo de revisão:
 
 5. O fluxo normal usa `rev-1` e `rev-2`, com seis rodadas de revisão por
-   entrega (objetivo declarado no campo `entrega` do `estado.json`), não por
+   entrega (objetivo declarado no campo `delivery` do `estado.json`), não por
    sub-unidade. A rodada 6 é a última: o que sobrar vai ao scout, com uma
    pergunta focada, e ele decide o destino de cada achado restante (bloqueia
    ou vai para a ficha), sem decidir pelo space. Só bloqueia o que a Regra 4
@@ -863,10 +863,12 @@ Política de escalonamento que o exec deve aplicar ao ciclo de revisão:
    uma fronteira limpa for necessária, o exec usa `herdr-swap` com handoff;
    `herdr-context-watch` mede o contexto somente em leitura.
 7. O scout devolve `answer.md` ao `{coordinator_name}`; não fala diretamente com o
-   usuário, não decide pelo space e não faz commit. Depois de ler a resposta,
-   se você ainda julgar necessária outra análise, ou se o scout registrar
-   divergência ou incerteza, pare e consulte o Breno. A decisão final deve estar
-   registrada antes de qualquer commit.
+   usuário, não decide pelo space fora do teto e não faz commit. Depois da
+   rodada 6 da entrega a resposta dele é a decisão: só uma INCERTEZA explícita
+   sobre achado que bloqueia (dado, dinheiro, segurança ou alerta) volta ao
+   Breno. Antes do teto o scout é consultivo: se você ainda julgar necessária
+   outra análise, ou se ele registrar divergência ou incerteza, pare e consulte
+   o Breno. A decisão final deve estar registrada antes de qualquer commit.
 
 Canal oficial para falar com outro agent: a CLI, `herdr agent prompt <alvo>
 "<texto>"`. Ela entrega pelo caminho suportado — respeita bracketed-paste,
@@ -1053,7 +1055,7 @@ As skills compartilhadas foram atualizadas; releia, em modo read-only,
 `skills/herdr/SKILL.md`, `skills/herdr-review/SKILL.md` e
 `skills/herdr-ask/SKILL.md` no projeto de ferramentas. A regra operacional é:
 `rev-1` e `rev-2` têm seis rodadas de revisão por entrega (objetivo declarado
-no campo `entrega` do `estado.json`), não por sub-unidade; a rodada 6 é a
+no campo `delivery` do `estado.json`), não por sub-unidade; a rodada 6 é a
 última e o que sobrar vai ao scout, com uma pergunta focada; ele decide o
 destino de cada achado restante (bloqueia ou vai para a ficha), sem decidir
 pelo space. Só bloqueia o que a Regra 4 das regras motrizes define: perda de
@@ -1064,9 +1066,12 @@ exec julgar necessária uma análise adicional, chama automaticamente
 dispatcher não limpa nem reseta revisores automaticamente: preserve o modelo e
 o reasoning observados e use `herdr-swap` quando uma troca de pane for
 necessária. O scout devolve somente para este exec, nunca diretamente ao
-usuário, e não decide nem faz commit. Se o scout registrar divergência ou
-incerteza, ou se este exec ainda julgar necessária outra análise, pare e leve a
-questão ao Breno. Registre a decisão final antes de qualquer commit.
+usuário, e não faz commit; fora do teto ele não decide pelo space, mas depois
+da rodada 6 da entrega a resposta dele é a decisão, e só uma INCERTEZA explícita
+sobre achado que bloqueia (dado, dinheiro, segurança ou alerta) volta ao Breno.
+Antes do teto, se o scout registrar divergência ou incerteza, ou se este exec
+ainda julgar necessária outra análise, pare e leve a questão ao Breno. Registre
+a decisão final antes de qualquer commit.
 
 {SOLUTION_CONTRACT_EXEC}
 
