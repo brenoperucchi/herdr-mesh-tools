@@ -21,12 +21,13 @@ UNPROVEN = {
     'process changed', 'foreign process owner', 'process ancestry too deep',
     'opencode service chain incomplete', 'opencode service not proven',
     'opencode service not under the user manager', 'opencode session not proven',
+    'opencode binaries not installed paths', 'opencode service outside the herdr unit',
 }
 UNAVAILABLE = {'herdr_read_failed', 'endpoint_missing', 'process ancestry unavailable',
                'process observation unavailable', 'invalid agent list', 'malformed process info',
                'shell not observed', 'malformed foreground processes', 'foreground not observed',
                'process command unavailable', 'invalid agent observation',
-               'process environment unavailable'}
+               'process environment unavailable', 'process cgroup unavailable'}
 
 
 class InputError(ValueError):

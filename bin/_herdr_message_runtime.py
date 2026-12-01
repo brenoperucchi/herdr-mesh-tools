@@ -143,7 +143,8 @@ def process_environment(pid):
     """Initial environment of an ancestor as the kernel recorded it at exec.
 
     A descendant cannot change it, so unlike its own environment it is not caller input.
-    Values are lists so a duplicated key is visible instead of silently resolved.
+    Only the two names the proof uses are decoded; every other value is ignored, bytes
+    included. Values are lists so a duplicated key is visible instead of resolved.
     """
     directory = PROC_ROOT / str(pid)
     try:
@@ -156,11 +157,29 @@ def process_environment(pid):
         result = {}
         for pair in raw.split(b'\0'):
             key, sep, value = pair.partition(b'=')
-            if sep:
-                result.setdefault(key.decode('utf-8'), []).append(value.decode('utf-8'))
+            if sep and key in (b'OPENCODE', b'OPENCODE_SESSION_ID'):
+                result.setdefault(key.decode('ascii'), []).append(value.decode('utf-8'))
         return result
     except (OSError, ValueError, UnicodeError) as exc:
         raise MessageError('identity_unproven: process environment unavailable') from exc
+
+
+def process_cgroup(pid):
+    """cgroup v2 path of a process, the unit systemd placed it in."""
+    try:
+        lines = (PROC_ROOT / str(pid) / 'cgroup').read_text().splitlines()
+    except (OSError, UnicodeError) as exc:
+        raise MessageError('identity_unproven: process cgroup unavailable') from exc
+    if len(lines) != 1 or not lines[0].startswith('0::/'):
+        raise MessageError('identity_unproven: process cgroup unavailable')
+    return lines[0][3:]
+
+
+def opencode_trusted_paths():
+    """Where the real binaries live, from the account database and not from HOME."""
+    import pwd
+    home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    return (home / '.cache/opencode/bin/opencode-pty', home / '.local/share/mise/installs/opencode')
 
 
 OPENCODE_SESSION = re.compile(r'^ses_[A-Za-z0-9]{8,64}$')
@@ -213,6 +232,18 @@ def opencode_command(chain):
     if (Path(serving['exe'].removesuffix(' (deleted)')).name not in ('opencode', 'opencode.exe') or
             serving['argv'][1:2] != ['serve'] or '--service' not in serving['argv']):
         raise MessageError('identity_unproven: opencode service not proven')
+    pty_root, server_root = opencode_trusted_paths()
+    pty_exe = Path(observations[pty]['exe'].removesuffix(' (deleted)'))
+    server_exe = Path(serving['exe'].removesuffix(' (deleted)'))
+    if pty_root not in pty_exe.parents or server_root not in server_exe.parents:
+        raise MessageError('identity_unproven: opencode binaries not installed paths')
+    uid = os.getuid()
+    unit = f'/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/herdr.service'
+    # A unit made by systemd-run, or any process outside the Herdr server's unit, is refused.
+    if any(process_cgroup(pid) != unit for pid in (shell, pty, server)):
+        raise MessageError('identity_unproven: opencode service outside the herdr unit')
+    if process_cgroup(manager) != f'/user.slice/user-{uid}.slice/user@{uid}.service/init.scope':
+        raise MessageError('identity_unproven: opencode service not under the user manager')
     if observations[manager]['comm'] != 'systemd' or '--user' not in observations[manager]['argv']:
         raise MessageError('identity_unproven: opencode service not under the user manager')
     env = process_environment(shell)
@@ -329,6 +360,11 @@ class Runtime:
         if not isinstance(final_agents, list):
             raise MessageError('identity_unproven: invalid agent list')
         unique_caller_session(endpoint(observed), final_agents)
+        again_found = [info for info in final_agents if isinstance(info, dict) and
+                       info.get('agent') == 'opencode' and isinstance(info.get('agent_session'), dict) and
+                       {k: info['agent_session'].get(k) for k in wanted} == wanted]
+        if len(again_found) != 1 or not same_endpoint(again_found[0], observed):
+            raise MessageError('identity_unproven: caller changed')
         final = self.get(observed['pane_id'])
         if not same_endpoint(observed, final):
             raise MessageError('identity_unproven: caller endpoint changed')

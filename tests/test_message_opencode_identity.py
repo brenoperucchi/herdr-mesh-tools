@@ -49,6 +49,14 @@ def world(monkeypatch):
         return copy.deepcopy(observations[pid])
     monkeypatch.setattr(module, 'process_observation', observation)
     monkeypatch.setattr(module, 'process_environment', lambda pid: copy.deepcopy(environments[pid]), raising=False)
+    uid = os.getuid()
+    unit = f'/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/herdr.service'
+    cgroups = {30: unit, 20: unit, 15: unit, 12: unit,
+               11: f'/user.slice/user-{uid}.slice/user@{uid}.service/init.scope'}
+    monkeypatch.setattr(module, 'process_cgroup', lambda pid: cgroups[pid], raising=False)
+    monkeypatch.setattr(module, 'opencode_trusted_paths', lambda: (
+        Path('/home/u/.cache/opencode/bin/opencode-pty'), Path('/home/u/.local/share/mise/installs/opencode')), raising=False)
+    monkeypatch.cgroups = cgroups
     monkeypatch.setattr(module, 'process_manager', lambda pid: dict(
         start=observations[pid]['start'], ppid=observations[pid]['ppid'],
         comm=Path(observations[pid]['exe']).name, argv=list(observations[pid]['argv'])), raising=False)
@@ -202,7 +210,7 @@ def test_process_environment_reads_only_the_initial_environment(tmp_path, monkey
     monkeypatch.setattr(module, 'PROC_ROOT', root)
     result = module.process_environment(20)
     assert result['OPENCODE_SESSION_ID'] == [SESSION, 'ses_b']
-    assert result['A'] == ['1']
+    assert 'A' not in result
     (d / 'environ').write_bytes(b'x' * (1 << 21))
     with pytest.raises(MessageError, match='identity_unproven'):
         module.process_environment(20)
@@ -236,3 +244,90 @@ def test_user_manager_replaced_during_the_proof_is_refused(world):
     observations[11]['start'] = 'reused-pid'
     with pytest.raises(MessageError, match='identity_unproven'):
         rt.caller()
+
+
+def test_unit_made_by_systemd_run_is_refused(world, monkeypatch):
+    """The forgery both reviewers reproduced: copies named opencode and opencode-pty."""
+    rt, chain, observations, environments, info = world
+    for pid in (20, 15, 12):
+        monkeypatch.cgroups[pid] = f'/user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service/app.slice/run-u99.service'
+    with pytest.raises(MessageError, match='identity_unproven'):
+        rt.caller()
+
+
+@pytest.mark.parametrize('pid', [20, 15, 12])
+def test_any_link_outside_the_herdr_unit_is_refused(world, monkeypatch, pid):
+    rt, chain, observations, environments, info = world
+    monkeypatch.cgroups[pid] = '/user.slice/user-1000.slice/session-2.scope'
+    with pytest.raises(MessageError, match='identity_unproven'):
+        rt.caller()
+
+
+def test_manager_outside_init_scope_is_refused(world, monkeypatch):
+    rt, chain, observations, environments, info = world
+    monkeypatch.cgroups[11] = '/user.slice/user-1000.slice/user@1000.service/app.slice/x.service'
+    with pytest.raises(MessageError, match='identity_unproven'):
+        rt.caller()
+
+
+@pytest.mark.parametrize('pid,exe', [(15, '/tmp/forge/opencode-pty'), (12, '/tmp/forge/opencode')])
+def test_binaries_outside_the_installed_paths_are_refused(world, pid, exe):
+    rt, chain, observations, environments, info = world
+    observations[pid]['exe'] = exe
+    with pytest.raises(MessageError, match='identity_unproven'):
+        rt.caller()
+
+
+def test_installed_path_prefix_must_be_a_real_parent_directory(world):
+    rt, chain, observations, environments, info = world
+    observations[12]['exe'] = '/home/u/.local/share/mise/installs/opencode-evil/opencode.exe'
+    with pytest.raises(MessageError, match='identity_unproven'):
+        rt.caller()
+
+
+@pytest.mark.parametrize('final', ['missing', 'diverges', 'duplicated'])
+def test_final_list_must_agree_with_the_selected_pane(world, monkeypatch, final):
+    rt, chain, observations, environments, info = world
+    lists = [0]
+
+    def read(*args):
+        if args[:2] != ('agent', 'list'):
+            return {}
+        lists[0] += 1
+        if lists[0] < 3:
+            return {'agents': [copy.deepcopy(info)]}
+        if final == 'missing':
+            return {'agents': []}
+        moved = copy.deepcopy(info)
+        if final == 'diverges':
+            moved['cwd'] = '/elsewhere'
+            return {'agents': [moved]}
+        return {'agents': [copy.deepcopy(info), moved]}
+    monkeypatch.setattr(rt, 'read', read)
+    with pytest.raises(MessageError, match='identity_unproven'):
+        rt.caller()
+
+
+def test_opaque_bytes_in_an_unrelated_variable_do_not_break_the_proof(tmp_path, monkeypatch):
+    root = tmp_path / 'proc'
+    d = root / '20'
+    d.mkdir(parents=True)
+    (d / 'environ').write_bytes(b'JUNK=\xff\xfe\0OPENCODE=1\0OPENCODE_SESSION_ID=' + SESSION.encode() + b'\0')
+    monkeypatch.setattr(module, 'PROC_ROOT', root)
+    assert module.process_environment(20) == {'OPENCODE': ['1'], 'OPENCODE_SESSION_ID': [SESSION]}
+    (d / 'environ').write_bytes(b'OPENCODE=1\0OPENCODE_SESSION_ID=\xff\0')
+    with pytest.raises(MessageError, match='identity_unproven'):
+        module.process_environment(20)
+
+
+def test_cgroup_reader_requires_a_single_unified_line(tmp_path, monkeypatch):
+    root = tmp_path / 'proc'
+    d = root / '12'
+    d.mkdir(parents=True)
+    monkeypatch.setattr(module, 'PROC_ROOT', root)
+    (d / 'cgroup').write_text('0::/a/b.service\n')
+    assert module.process_cgroup(12) == '/a/b.service'
+    for bad in ('1:name=systemd:/a\n0::/a\n', '', '3:cpu:/x\n'):
+        (d / 'cgroup').write_text(bad)
+        with pytest.raises(MessageError, match='identity_unproven'):
+            module.process_cgroup(12)
