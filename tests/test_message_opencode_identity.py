@@ -1,0 +1,201 @@
+"""Caller proof for commands that OpenCode runs through its shared service.
+
+The command is not a descendant of the pane shell, so the proof comes from its own
+ancestors: bash under opencode-pty, under `opencode serve --service`, under the user
+systemd manager. The session id is read from the initial environment of the bash that
+the service spawned, never from the caller's own environment.
+"""
+import copy
+import os
+import sys
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'bin'))
+import _herdr_message_runtime as module
+from _herdr_message_ledger import MessageError
+from test_message_ledger import endpoint
+
+SESSION = 'ses_dcdba0df1ffeUaTU52hZ76YGD4'
+PTY = '/home/u/.cache/opencode/bin/opencode-pty/0.6.0-x/opencode-pty'
+SERVER = '/home/u/.local/share/mise/installs/opencode/2.4.3/node_modules/@opencode/cli/bin/opencode.exe'
+
+
+def opencode_pane(name='oc', session=SESSION):
+    info = endpoint(name)
+    info['agent'] = 'opencode'
+    info['agent_session'] = dict(kind='id', source='herdr:opencode', value=session)
+    return info
+
+
+@pytest.fixture
+def world(monkeypatch):
+    rt = module.Runtime(env={'HERDR_SOCKET_PATH': '/tmp/test-herdr-socket'})
+    chain = {30: 's30', 20: 's20', 15: 's15', 12: 's12', 11: 's11'}
+    observations = {
+        30: dict(start='s30', ppid=20, exe='/usr/bin/python3', argv=['python3', 'herdr-message']),
+        20: dict(start='s20', ppid=15, exe='/usr/bin/bash', argv=['bash']),
+        15: dict(start='s15', ppid=12, exe=PTY, argv=['opencode-pty', 'daemon', '--name', 'n']),
+        12: dict(start='s12', ppid=11, exe=SERVER, argv=['opencode', 'serve', '--service']),
+        11: dict(start='s11', ppid=1, exe='/usr/lib/systemd/systemd', argv=['systemd', '--user'])}
+    environments = {20: {'OPENCODE': ['1'], 'OPENCODE_SESSION_ID': [SESSION]}}
+    info = opencode_pane()
+    monkeypatch.setattr(module, 'ancestors', lambda: dict(chain))
+    monkeypatch.setattr(module, 'process_observation', lambda pid: copy.deepcopy(observations[pid]))
+    monkeypatch.setattr(module, 'process_environment', lambda pid: copy.deepcopy(environments[pid]), raising=False)
+    monkeypatch.setattr(rt, 'read', lambda *a: {'agents': [copy.deepcopy(info)]})
+    monkeypatch.setattr(rt, 'get', lambda _: copy.deepcopy(info))
+    return rt, chain, observations, environments, info
+
+
+def test_opencode_command_is_proven_by_its_own_ancestors(world):
+    rt, chain, observations, environments, info = world
+    assert rt.caller() == info
+
+
+def test_callers_own_environment_cannot_choose_the_session(world, monkeypatch):
+    rt, chain, observations, environments, info = world
+    other = opencode_pane('other', 'ses_forged0000000000000000')
+    monkeypatch.setattr(rt, 'read', lambda *a: {'agents': [copy.deepcopy(info), copy.deepcopy(other)]})
+    monkeypatch.setenv('OPENCODE_SESSION_ID', other['agent_session']['value'])
+    assert rt.caller() == info
+
+
+def test_session_without_a_registered_opencode_pane_is_refused(world, monkeypatch):
+    rt, chain, observations, environments, info = world
+    environments[20]['OPENCODE_SESSION_ID'] = ['ses_unknown0000000000000000']
+    with pytest.raises(MessageError, match='identity_unproven'):
+        rt.caller()
+
+
+def test_same_session_claimed_by_two_panes_is_refused(world, monkeypatch):
+    rt, chain, observations, environments, info = world
+    twin = opencode_pane('twin')
+    monkeypatch.setattr(rt, 'read', lambda *a: {'agents': [copy.deepcopy(info), copy.deepcopy(twin)]})
+    with pytest.raises(MessageError, match='identity_unproven'):
+        rt.caller()
+
+
+@pytest.mark.parametrize('agent,source', [('codex', 'herdr:opencode'), ('opencode', 'herdr:codex')])
+def test_only_an_opencode_session_from_the_opencode_integration_counts(world, monkeypatch, agent, source):
+    rt, chain, observations, environments, info = world
+    info['agent'] = agent
+    info['agent_session']['source'] = source
+    with pytest.raises(MessageError, match='identity_unproven'):
+        rt.caller()
+
+
+def test_pty_daemon_started_by_the_caller_is_refused(world):
+    rt, chain, observations, environments, info = world
+    observations[12].update(exe='/usr/bin/bash', argv=['bash'])
+    with pytest.raises(MessageError, match='identity_unproven'):
+        rt.caller()
+
+
+def test_server_not_under_the_user_manager_is_refused(world):
+    rt, chain, observations, environments, info = world
+    observations[11].update(exe='/usr/bin/bash', argv=['bash'])
+    with pytest.raises(MessageError, match='identity_unproven'):
+        rt.caller()
+
+
+def test_server_without_service_flag_is_refused(world):
+    rt, chain, observations, environments, info = world
+    observations[12]['argv'] = ['opencode', 'serve']
+    with pytest.raises(MessageError, match='identity_unproven'):
+        rt.caller()
+
+
+@pytest.mark.parametrize('values', [[], [SESSION, 'ses_other0000000000000000'], ['not-a-session'], ['']])
+def test_missing_duplicate_or_malformed_session_is_refused(world, monkeypatch, values):
+    rt, chain, observations, environments, info = world
+    environments[20]['OPENCODE_SESSION_ID'] = values
+    # A pane registered under the first value would match if the format were not checked.
+    if values and values[0] != SESSION:
+        info['agent_session']['value'] = values[0]
+    with pytest.raises(MessageError, match='identity_unproven'):
+        rt.caller()
+
+
+def test_session_changing_between_reads_of_the_proof_is_refused(world, monkeypatch):
+    rt, chain, observations, environments, info = world
+    reads = [0]
+
+    def changing(pid):
+        reads[0] += 1
+        return {'OPENCODE': ['1'], 'OPENCODE_SESSION_ID': [SESSION if reads[0] == 1 else 'ses_other0000000000000000']}
+    monkeypatch.setattr(module, 'process_environment', changing)
+    with pytest.raises(MessageError, match='identity_unproven'):
+        rt.caller()
+
+
+def test_second_pane_claiming_the_session_after_the_first_read_is_refused(world, monkeypatch):
+    rt, chain, observations, environments, info = world
+    lists = [0]
+
+    def read(*args):
+        if args[:2] != ('agent', 'list'):
+            return {}
+        lists[0] += 1  # 1: pane path, 2: opencode path, 3: final re-read
+        return {'agents': [copy.deepcopy(info)] + ([copy.deepcopy(opencode_pane('twin'))] if lists[0] > 2 else [])}
+    monkeypatch.setattr(rt, 'read', read)
+    with pytest.raises(MessageError, match='identity_unproven'):
+        rt.caller()
+
+
+def test_command_must_be_a_direct_child_of_the_service_shell_chain(world):
+    rt, chain, observations, environments, info = world
+    chain.pop(20)
+    observations[30]['ppid'] = 15
+    with pytest.raises(MessageError, match='identity_unproven'):
+        rt.caller()
+
+
+@pytest.mark.parametrize('field', ['start', 'ppid', 'exe', 'argv'])
+def test_process_change_during_the_proof_is_refused(world, monkeypatch, field):
+    rt, chain, observations, environments, info = world
+    reads = {}
+
+    def snapshot(pid):
+        reads[pid] = reads.get(pid, 0) + 1
+        result = copy.deepcopy(observations[pid])
+        if pid == 12 and reads[pid] > 1:
+            result[field] = {'start': 'new', 'ppid': 1, 'exe': '/different', 'argv': ['x']}[field]
+        return result
+    monkeypatch.setattr(module, 'process_observation', snapshot)
+    with pytest.raises(MessageError, match='identity_unproven'):
+        rt.caller()
+
+
+@pytest.mark.parametrize('field', ['terminal_id', 'pane_id', 'cwd'])
+def test_pane_change_after_the_proof_is_refused(world, monkeypatch, field):
+    rt, chain, observations, environments, info = world
+    changed = copy.deepcopy(info)
+    changed[field] = 'replacement'
+    monkeypatch.setattr(rt, 'get', Mock(side_effect=[info, changed]))
+    with pytest.raises(MessageError, match='identity_unproven'):
+        rt.caller()
+
+
+def test_other_agents_never_get_the_opencode_path(world):
+    """A Codex-style host ancestor is still refused; the new path is OpenCode only."""
+    rt, chain, observations, environments, info = world
+    observations[15].update(exe='/native/codex', argv=['codex', 'app-server'])
+    with pytest.raises(MessageError, match='identity_unproven'):
+        rt.caller()
+
+
+def test_process_environment_reads_only_the_initial_environment(tmp_path, monkeypatch):
+    root = tmp_path / 'proc'
+    d = root / '20'
+    d.mkdir(parents=True)
+    (d / 'environ').write_bytes(b'A=1\0OPENCODE_SESSION_ID=' + SESSION.encode() + b'\0OPENCODE_SESSION_ID=ses_b\0')
+    monkeypatch.setattr(module, 'PROC_ROOT', root)
+    result = module.process_environment(20)
+    assert result['OPENCODE_SESSION_ID'] == [SESSION, 'ses_b']
+    assert result['A'] == ['1']
+    (d / 'environ').write_bytes(b'x' * (1 << 21))
+    with pytest.raises(MessageError, match='identity_unproven'):
+        module.process_environment(20)

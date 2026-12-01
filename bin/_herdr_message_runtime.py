@@ -3,6 +3,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import stat
 import shlex
@@ -111,6 +112,82 @@ def unique_caller_session(candidate, agents):
             raise MessageError('identity_unproven: session_claimed_by_multiple_panes')
 
 
+def process_environment(pid):
+    """Initial environment of an ancestor as the kernel recorded it at exec.
+
+    A descendant cannot change it, so unlike its own environment it is not caller input.
+    Values are lists so a duplicated key is visible instead of silently resolved.
+    """
+    directory = PROC_ROOT / str(pid)
+    try:
+        if directory.stat().st_uid != os.getuid():
+            raise MessageError('identity_unproven: foreign process owner')
+        with (directory / 'environ').open('rb') as stream:
+            raw = stream.read(1 << 20 | 1)
+        if len(raw) > 1 << 20:
+            raise MessageError('identity_unproven: process environment unavailable')
+        result = {}
+        for pair in raw.split(b'\0'):
+            key, sep, value = pair.partition(b'=')
+            if sep:
+                result.setdefault(key.decode('utf-8'), []).append(value.decode('utf-8'))
+        return result
+    except (OSError, ValueError, UnicodeError) as exc:
+        raise MessageError('identity_unproven: process environment unavailable') from exc
+
+
+OPENCODE_SESSION = re.compile(r'^ses_[A-Za-z0-9]{8,64}$')
+
+
+def opencode_command(chain):
+    """Session of a command that OpenCode ran through its service, or None.
+
+    Requires: command -> ... -> bash -> opencode-pty daemon -> `opencode serve
+    --service` -> user systemd manager, all owned by this user and consecutive in the
+    chain. The session id comes from the initial environment of the bash directly under
+    the daemon. A daemon or server the caller started itself has a different parent and
+    is refused, so the caller cannot pick a session by spawning its own.
+    """
+    ordered = list(chain)
+    observations = {}
+
+    def observe(pid):
+        observed = process_observation(pid)
+        if observed['start'] != chain[pid]:
+            raise MessageError('identity_unproven: process identity changed')
+        observations[pid] = observed
+        return observed
+
+    daemon = None
+    for index, pid in enumerate(ordered):
+        observed = observe(pid)
+        if Path(observed['exe'].removesuffix(' (deleted)')).name == 'opencode-pty' and observed['argv'][1:2] == ['daemon']:
+            daemon = index
+            break
+    if daemon is None:
+        return None
+    if daemon < 2 or daemon + 2 >= len(ordered):
+        # daemon < 2: the caller itself would be the "shell" whose environment we trust.
+        raise MessageError('identity_unproven: opencode service chain incomplete')
+    shell, pty, server, manager = ordered[daemon - 1], ordered[daemon], ordered[daemon + 1], ordered[daemon + 2]
+    for pid in ordered[:daemon + 3]:
+        observe(pid)
+    for pid, parent in zip(ordered[:daemon + 2], ordered[1:daemon + 3]):
+        if observations[pid]['ppid'] != parent:
+            raise MessageError('identity_unproven: process ancestry changed')
+    serving = observations[server]
+    if (Path(serving['exe'].removesuffix(' (deleted)')).name not in ('opencode', 'opencode.exe') or
+            serving['argv'][1:2] != ['serve'] or '--service' not in serving['argv']):
+        raise MessageError('identity_unproven: opencode service not proven')
+    if Path(observations[manager]['exe']).name != 'systemd' or '--user' not in observations[manager]['argv']:
+        raise MessageError('identity_unproven: opencode service not under the user manager')
+    env = process_environment(shell)
+    values = env.get('OPENCODE_SESSION_ID', [])
+    if env.get('OPENCODE') != ['1'] or len(values) != 1 or not OPENCODE_SESSION.match(values[0]):
+        raise MessageError('identity_unproven: opencode session not proven')
+    return dict(session=values[0], path=observations)
+
+
 def local_context():
     """Recover routing hints hidden by Codex's shell sandbox, never caller authority."""
     env = dict(os.environ)
@@ -195,8 +272,51 @@ class Runtime:
         endpoint(info)
         return info
 
+    def opencode_caller(self, chain, proof):
+        agents = self.read('agent', 'list').get('agents')
+        if not isinstance(agents, list):
+            raise MessageError('identity_unproven: invalid agent list')
+        wanted = dict(kind='id', source='herdr:opencode', value=proof['session'])
+        found = []
+        for info in agents:
+            if not isinstance(info, dict) or not isinstance(info.get('pane_id'), str) or not info['pane_id']:
+                raise MessageError('identity_unproven: invalid agent observation')
+            session = info.get('agent_session')
+            if (info.get('agent') == 'opencode' and isinstance(session, dict) and
+                    {k: session.get(k) for k in wanted} == wanted):
+                found.append(info)
+        if len(found) != 1:
+            raise MessageError('identity_unproven: caller missing, changed or ambiguous')
+        observed = self.get(found[0]['pane_id'])
+        if not same_endpoint(found[0], observed):
+            raise MessageError('identity_unproven: caller changed')
+        unique_caller_session(endpoint(observed), agents)
+        final_agents = self.read('agent', 'list').get('agents')
+        if not isinstance(final_agents, list):
+            raise MessageError('identity_unproven: invalid agent list')
+        unique_caller_session(endpoint(observed), final_agents)
+        final = self.get(observed['pane_id'])
+        if not same_endpoint(observed, final):
+            raise MessageError('identity_unproven: caller endpoint changed')
+        again = opencode_command(chain)
+        if (again is None or again['session'] != proof['session'] or again['path'] != proof['path'] or
+                ancestors() != chain):
+            raise MessageError('identity_unproven: process context changed')
+        return endpoint(final)
+
     def caller(self):
         chain = ancestors()
+        try:
+            return self.pane_caller(chain)
+        except MessageError as refusal:
+            # Only after the pane-shell proof fails, so every other agent keeps exactly
+            # the old path and the old observation sequence.
+            proof = opencode_command(chain)
+            if proof is None:
+                raise refusal
+            return self.opencode_caller(chain, proof)
+
+    def pane_caller(self, chain):
         matches = []
         refusals = []
         agents = self.read('agent', 'list').get('agents')
