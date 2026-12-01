@@ -112,6 +112,33 @@ def unique_caller_session(candidate, agents):
             raise MessageError('identity_unproven: session_claimed_by_multiple_panes')
 
 
+def process_manager(pid):
+    """Kernel observation of the user systemd manager, which hides /proc/PID/exe.
+
+    Same sampling as process_observation but identified by comm and argv instead.
+    """
+    directory = PROC_ROOT / str(pid)
+    try:
+        if directory.stat().st_uid != os.getuid():
+            raise MessageError('identity_unproven: foreign process owner')
+        before = (directory / 'stat').read_text()
+        fields = before[before.rfind(')') + 2:].split()
+        with (directory / 'cmdline').open('rb') as stream:
+            raw = stream.read(65537)
+        if len(raw) > 65536 or not raw:
+            raise MessageError('identity_unproven: process command unavailable')
+        observed = dict(start=fields[19], ppid=int(fields[1]),
+                        comm=(directory / 'comm').read_text().strip(),
+                        argv=[v.decode('utf-8') for v in raw.split(b'\0') if v])
+        after = (directory / 'stat').read_text()
+        again = after[after.rfind(')') + 2:].split()
+        if (observed['start'], observed['ppid']) != (again[19], int(again[1])):
+            raise MessageError('identity_unproven: process changed')
+        return observed
+    except (OSError, ValueError, IndexError, UnicodeError) as exc:
+        raise MessageError('identity_unproven: process observation unavailable') from exc
+
+
 def process_environment(pid):
     """Initial environment of an ancestor as the kernel recorded it at exec.
 
@@ -160,7 +187,10 @@ def opencode_command(chain):
 
     daemon = None
     for index, pid in enumerate(ordered):
-        observed = observe(pid)
+        try:
+            observed = process_observation(pid)
+        except MessageError:
+            continue  # unreadable (for example the user manager): cannot be the daemon
         if Path(observed['exe'].removesuffix(' (deleted)')).name == 'opencode-pty' and observed['argv'][1:2] == ['daemon']:
             daemon = index
             break
@@ -170,8 +200,12 @@ def opencode_command(chain):
         # daemon < 2: the caller itself would be the "shell" whose environment we trust.
         raise MessageError('identity_unproven: opencode service chain incomplete')
     shell, pty, server, manager = ordered[daemon - 1], ordered[daemon], ordered[daemon + 1], ordered[daemon + 2]
-    for pid in ordered[:daemon + 3]:
+    for pid in ordered[:daemon + 2]:
         observe(pid)
+    manager_seen = process_manager(manager)
+    if manager_seen['start'] != chain[manager]:
+        raise MessageError('identity_unproven: process identity changed')
+    observations[manager] = manager_seen
     for pid, parent in zip(ordered[:daemon + 2], ordered[1:daemon + 3]):
         if observations[pid]['ppid'] != parent:
             raise MessageError('identity_unproven: process ancestry changed')
@@ -179,7 +213,7 @@ def opencode_command(chain):
     if (Path(serving['exe'].removesuffix(' (deleted)')).name not in ('opencode', 'opencode.exe') or
             serving['argv'][1:2] != ['serve'] or '--service' not in serving['argv']):
         raise MessageError('identity_unproven: opencode service not proven')
-    if Path(observations[manager]['exe']).name != 'systemd' or '--user' not in observations[manager]['argv']:
+    if observations[manager]['comm'] != 'systemd' or '--user' not in observations[manager]['argv']:
         raise MessageError('identity_unproven: opencode service not under the user manager')
     env = process_environment(shell)
     values = env.get('OPENCODE_SESSION_ID', [])

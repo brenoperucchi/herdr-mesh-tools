@@ -43,8 +43,15 @@ def world(monkeypatch):
     environments = {20: {'OPENCODE': ['1'], 'OPENCODE_SESSION_ID': [SESSION]}}
     info = opencode_pane()
     monkeypatch.setattr(module, 'ancestors', lambda: dict(chain))
-    monkeypatch.setattr(module, 'process_observation', lambda pid: copy.deepcopy(observations[pid]))
+    def observation(pid):
+        if pid == 11:  # the real user manager hides /proc/PID/exe from its own user
+            raise MessageError('identity_unproven: process observation unavailable')
+        return copy.deepcopy(observations[pid])
+    monkeypatch.setattr(module, 'process_observation', observation)
     monkeypatch.setattr(module, 'process_environment', lambda pid: copy.deepcopy(environments[pid]), raising=False)
+    monkeypatch.setattr(module, 'process_manager', lambda pid: dict(
+        start=observations[pid]['start'], ppid=observations[pid]['ppid'],
+        comm=Path(observations[pid]['exe']).name, argv=list(observations[pid]['argv'])), raising=False)
     monkeypatch.setattr(rt, 'read', lambda *a: {'agents': [copy.deepcopy(info)]})
     monkeypatch.setattr(rt, 'get', lambda _: copy.deepcopy(info))
     return rt, chain, observations, environments, info
@@ -199,3 +206,33 @@ def test_process_environment_reads_only_the_initial_environment(tmp_path, monkey
     (d / 'environ').write_bytes(b'x' * (1 << 21))
     with pytest.raises(MessageError, match='identity_unproven'):
         module.process_environment(20)
+
+
+def test_unreadable_ancestor_without_an_opencode_daemon_keeps_the_original_refusal(world, monkeypatch):
+    rt, chain, observations, environments, info = world
+    observations[15].update(exe='/usr/bin/bash', argv=['bash'])
+    with pytest.raises(MessageError) as raised:
+        rt.caller()
+    assert 'malformed process info' in str(raised.value)
+
+
+def test_user_manager_reader_does_not_need_the_executable_link(tmp_path, monkeypatch):
+    root = tmp_path / 'proc'
+    d = root / '11'
+    d.mkdir(parents=True)
+    (d / 'stat').write_text('11 (systemd) ' + ' '.join(['S', '1', *(['0'] * 17), '77']))
+    (d / 'cmdline').write_bytes(b'/usr/lib/systemd/systemd\0--user\0')
+    (d / 'comm').write_text('systemd\n')
+    monkeypatch.setattr(module, 'PROC_ROOT', root)
+    assert module.process_manager(11) == dict(start='77', ppid=1, comm='systemd',
+                                              argv=['/usr/lib/systemd/systemd', '--user'])
+    (d / 'cmdline').write_bytes(b'x' * 65537)
+    with pytest.raises(MessageError, match='identity_unproven'):
+        module.process_manager(11)
+
+
+def test_user_manager_replaced_during_the_proof_is_refused(world):
+    rt, chain, observations, environments, info = world
+    observations[11]['start'] = 'reused-pid'
+    with pytest.raises(MessageError, match='identity_unproven'):
+        rt.caller()
