@@ -187,6 +187,13 @@ def opencode_trusted_paths():
     return (home / '.cache/opencode/bin/opencode-pty', home / '.local/share/mise/installs/opencode')
 
 
+def process_exe(pid):
+    try:
+        return Path(os.readlink(PROC_ROOT / str(pid) / 'exe').removesuffix(' (deleted)'))
+    except OSError as exc:
+        raise MessageError('identity_unproven: process executable unavailable') from exc
+
+
 def _tcp_entries():
     """(local, remote, state, inode) of every TCP socket the kernel lists."""
     entries = []
@@ -424,7 +431,14 @@ class Runtime:
             if not all(isinstance(p, dict) and type(p.get('pid')) is int and p['pid'] > 0
                        for p in proc['foreground_processes']):
                 raise MessageError('identity_unproven: malformed foreground processes')
-            clients = {p['pid'] for p in proc['foreground_processes']}
+            server_root = opencode_trusted_paths()[1]
+            clients = set()
+            for p in proc['foreground_processes']:
+                try:
+                    if server_root in process_exe(p['pid']).parents:
+                        clients.add(p['pid'])
+                except MessageError:
+                    continue
             if not clients or not pane_connected_to_server(clients, proof['server']):
                 raise MessageError('identity_unproven: opencode pane not connected to the service')
             return proc

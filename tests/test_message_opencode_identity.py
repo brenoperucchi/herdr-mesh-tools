@@ -66,6 +66,8 @@ def world(monkeypatch):
         return {'agents': [copy.deepcopy(info)]}
     monkeypatch.setattr(rt, 'read', read)
     monkeypatch.setattr(rt, 'get', lambda _: copy.deepcopy(info))
+    monkeypatch.exes = {901: Path(SERVER)}
+    monkeypatch.setattr(module, 'process_exe', lambda pid: monkeypatch.exes[pid] if pid in monkeypatch.exes else (_ for _ in ()).throw(MessageError('identity_unproven: process executable unavailable')), raising=False)
     monkeypatch.connected = [True]
     monkeypatch.seen = []
     def connected(clients, server):
@@ -500,4 +502,18 @@ def test_non_positive_shell_pid_is_refused(world, monkeypatch):
         return {'agents': [copy.deepcopy(info)]}
     monkeypatch.setattr(rt, 'read', read)
     with pytest.raises(MessageError, match='shell not observed'):
+        rt.caller()
+
+
+def test_foreground_process_that_is_not_the_installed_opencode_client_does_not_count(world, monkeypatch):
+    rt, chain, observations, environments, info = world
+    monkeypatch.exes[901] = Path('/tmp/evil/opencode')
+    with pytest.raises(MessageError, match='not connected to the service'):
+        rt.caller()
+
+
+def test_foreground_process_with_unreadable_executable_does_not_count(world, monkeypatch):
+    rt, chain, observations, environments, info = world
+    monkeypatch.exes.clear()
+    with pytest.raises(MessageError, match='not connected to the service'):
         rt.caller()
