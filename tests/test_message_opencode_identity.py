@@ -60,8 +60,14 @@ def world(monkeypatch):
     monkeypatch.setattr(module, 'process_manager', lambda pid: dict(
         start=observations[pid]['start'], ppid=observations[pid]['ppid'],
         comm=Path(observations[pid]['exe']).name, argv=list(observations[pid]['argv'])), raising=False)
-    monkeypatch.setattr(rt, 'read', lambda *a: {'agents': [copy.deepcopy(info)]})
+    def read(*args):
+        if args[:2] == ('pane', 'process-info'):
+            return {'process_info': {'shell_pid': 900, 'foreground_processes': [{'pid': 901}]}}
+        return {'agents': [copy.deepcopy(info)]}
+    monkeypatch.setattr(rt, 'read', read)
     monkeypatch.setattr(rt, 'get', lambda _: copy.deepcopy(info))
+    monkeypatch.connected = [True]
+    monkeypatch.setattr(module, 'pane_connected_to_server', lambda shell, server: monkeypatch.connected[0], raising=False)
     return rt, chain, observations, environments, info
 
 
@@ -72,9 +78,7 @@ def test_opencode_command_is_proven_by_its_own_ancestors(world):
 
 def test_callers_own_environment_cannot_choose_the_session(world, monkeypatch):
     rt, chain, observations, environments, info = world
-    other = opencode_pane('other', 'ses_forged0000000000000000')
-    monkeypatch.setattr(rt, 'read', lambda *a: {'agents': [copy.deepcopy(info), copy.deepcopy(other)]})
-    monkeypatch.setenv('OPENCODE_SESSION_ID', other['agent_session']['value'])
+    monkeypatch.setenv('OPENCODE_SESSION_ID', 'ses_forged0000000000000000')
     assert rt.caller() == info
 
 
@@ -151,6 +155,8 @@ def test_second_pane_claiming_the_session_after_the_first_read_is_refused(world,
     lists = [0]
 
     def read(*args):
+        if args[:2] == ('pane', 'process-info'):
+            return {'process_info': {'shell_pid': 900, 'foreground_processes': [{'pid': 901}]}}
         if args[:2] != ('agent', 'list'):
             return {}
         lists[0] += 1  # 1: pane path, 2: opencode path, 3: final re-read
@@ -221,7 +227,8 @@ def test_unreadable_ancestor_without_an_opencode_daemon_keeps_the_original_refus
     observations[15].update(exe='/usr/bin/bash', argv=['bash'])
     with pytest.raises(MessageError) as raised:
         rt.caller()
-    assert 'malformed process info' in str(raised.value)
+    assert 'opencode' not in str(raised.value)
+    assert 'identity_unproven' in str(raised.value)
 
 
 def test_user_manager_reader_does_not_need_the_executable_link(tmp_path, monkeypatch):
@@ -291,6 +298,8 @@ def test_final_list_must_agree_with_the_selected_pane(world, monkeypatch, final)
     lists = [0]
 
     def read(*args):
+        if args[:2] == ('pane', 'process-info'):
+            return {'process_info': {'shell_pid': 900, 'foreground_processes': [{'pid': 901}]}}
         if args[:2] != ('agent', 'list'):
             return {}
         lists[0] += 1
@@ -331,3 +340,78 @@ def test_cgroup_reader_requires_a_single_unified_line(tmp_path, monkeypatch):
         (d / 'cgroup').write_text(bad)
         with pytest.raises(MessageError, match='identity_unproven'):
             module.process_cgroup(12)
+
+
+def test_second_opencode_pane_closes_the_path(world, monkeypatch):
+    """One service, two panes: a command of either could claim the other's session."""
+    rt, chain, observations, environments, info = world
+    other = opencode_pane('other', 'ses_other0000000000000000')
+
+    def read(*args):
+        if args[:2] == ('pane', 'process-info'):
+            return {'process_info': {'shell_pid': 900}}
+        return {'agents': [copy.deepcopy(info), copy.deepcopy(other)]}
+    monkeypatch.setattr(rt, 'read', read)
+    with pytest.raises(MessageError, match='more than one opencode pane'):
+        rt.caller()
+
+
+def test_pane_without_a_connection_to_the_chain_server_is_refused(world, monkeypatch):
+    rt, chain, observations, environments, info = world
+    monkeypatch.connected[0] = False
+    with pytest.raises(MessageError, match='not connected to the service'):
+        rt.caller()
+
+
+@pytest.mark.parametrize('broker', ['codex-app-server', 'managed-daemon'])
+def test_known_broker_between_caller_and_service_is_refused(world, broker):
+    """A broker the pane proof refuses must not be accepted through the OpenCode chain."""
+    rt, chain, observations, environments, info = world
+    if broker == 'codex-app-server':
+        observations[20].update(exe='/native/codex', argv=['codex', 'app-server'])
+    else:
+        observations[20].update(exe='/home/u/.codex/app-server-daemon/codex', argv=['codex'])
+    with pytest.raises(MessageError, match='brokered_execution_requires_client_binding'):
+        rt.caller()
+
+
+def _fake_proc(tmp_path, monkeypatch, *, client_connects=True, server_owns_peer=True, state='01'):
+    root = tmp_path / 'proc'
+    (root / 'net').mkdir(parents=True)
+
+    def process(pid, ppid, sockets):
+        d = root / str(pid)
+        (d / 'fd').mkdir(parents=True)
+        (d / 'stat').write_text(f'{pid} (x) ' + ' '.join(['S', str(ppid), *(['0'] * 17), '1']))
+        for n, inode in enumerate(sockets):
+            (d / 'fd' / str(n)).symlink_to(f'socket:[{inode}]')
+    process(900, 1, [])                      # pane shell
+    process(901, 900, ['111'])               # tui client under the shell
+    process(305, 1, ['222', '333'])          # service: listener and accepted end
+    process(400, 1, ['999'])                 # unrelated
+    header = '  sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n'
+    rows = [f' 0: 0100007F:C0A8 0100007F:BEEF {state} 00000000:00000000 00:00000000 00000000 1000 0 111' if client_connects else ' 0: 0100007F:C0A8 0100007F:BEEF 01 00000000:00000000 00:00000000 00000000 1000 0 999',
+            ' 1: 0100007F:BEEF 0100007F:C0A8 01 00000000:00000000 00:00000000 00000000 1000 0 ' + ('333' if server_owns_peer else '888'),
+            ' 2: 0100007F:BEEF 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 222']
+    (root / 'net' / 'tcp').write_text(header + '\n'.join(rows) + '\n')
+    monkeypatch.setattr(module, 'PROC_ROOT', root)
+
+
+def test_connection_between_pane_client_and_server_is_proven_by_inode(tmp_path, monkeypatch):
+    _fake_proc(tmp_path, monkeypatch)
+    assert module.pane_connected_to_server(900, 305) is True
+
+
+def test_client_outside_the_pane_does_not_count(tmp_path, monkeypatch):
+    _fake_proc(tmp_path, monkeypatch, client_connects=False)
+    assert module.pane_connected_to_server(900, 305) is False
+
+
+def test_peer_end_not_owned_by_the_server_does_not_count(tmp_path, monkeypatch):
+    _fake_proc(tmp_path, monkeypatch, server_owns_peer=False)
+    assert module.pane_connected_to_server(900, 305) is False
+
+
+def test_connection_that_is_not_established_does_not_count(tmp_path, monkeypatch):
+    _fake_proc(tmp_path, monkeypatch, state='06')
+    assert module.pane_connected_to_server(900, 305) is False

@@ -22,12 +22,14 @@ UNPROVEN = {
     'opencode service chain incomplete', 'opencode service not proven',
     'opencode service not under the user manager', 'opencode session not proven',
     'opencode binaries not installed paths', 'opencode service outside the herdr unit',
+    'more than one opencode pane', 'opencode pane not connected to the service',
 }
 UNAVAILABLE = {'herdr_read_failed', 'endpoint_missing', 'process ancestry unavailable',
                'process observation unavailable', 'invalid agent list', 'malformed process info',
                'shell not observed', 'malformed foreground processes', 'foreground not observed',
                'process command unavailable', 'invalid agent observation',
-               'process environment unavailable', 'process cgroup unavailable'}
+               'process environment unavailable', 'process cgroup unavailable',
+               'process sockets unavailable', 'process table unavailable'}
 
 
 class InputError(ValueError):

@@ -297,7 +297,7 @@ def test_all_caller_guard_literal_causes_catalogued():
     import _herdr_identity_diagnosis as diag
     root=Path(__file__).resolve().parents[1]
     files=[root/'bin/_herdr_message_runtime.py',root/'bin/_herdr_message_ledger.py']
-    wanted={'ancestors','process_observation','process_environment','process_manager','process_cgroup','opencode_trusted_paths','caller_path','opencode_command','unique_caller_session','read','caller','pane_caller','opencode_caller','get','endpoint'}
+    wanted={'ancestors','process_observation','process_environment','process_manager','process_cgroup','opencode_trusted_paths','is_brokered','_socket_inodes','_descendants','pane_connected_to_server','caller_path','opencode_command','unique_caller_session','read','caller','pane_caller','opencode_caller','get','endpoint'}
     literals=set()
     for path in files:
         tree=ast.parse(path.read_text())

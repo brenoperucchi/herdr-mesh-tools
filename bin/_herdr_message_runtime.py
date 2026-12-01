@@ -63,6 +63,15 @@ def process_observation(pid):
         raise MessageError('identity_unproven: process observation unavailable') from exc
 
 
+def is_brokered(observed):
+    """A shared app-server proves its host, never the client that asked for the command."""
+    executable = observed['exe'].removesuffix(' (deleted)')
+    native_codex = Path(executable).name in ('codex', 'codex.exe')
+    return ('/app-server-daemon/' in executable or
+            (native_codex and ('app-server' in observed['argv'][1:] or
+                               '--managed-daemon' in observed['argv'][1:])))
+
+
 def caller_path(chain, foreground, shell):
     """An app-server ancestor proves its host, never its requesting client.
 
@@ -85,11 +94,7 @@ def caller_path(chain, foreground, shell):
             raise MessageError('identity_unproven: process identity changed')
         if i + 1 < len(ordered) and observed['ppid'] != ordered[i + 1]:
             raise MessageError('identity_unproven: process ancestry changed')
-        executable = observed['exe'].removesuffix(' (deleted)')
-        native_codex = Path(executable).name in ('codex', 'codex.exe')
-        if ('/app-server-daemon/' in executable or
-                (native_codex and ('app-server' in observed['argv'][1:] or
-                                   '--managed-daemon' in observed['argv'][1:]))):
+        if is_brokered(observed):
             raise MessageError('identity_unproven: brokered_execution_requires_client_binding')
         observations[pid] = observed
         if pid == target:
@@ -182,6 +187,78 @@ def opencode_trusted_paths():
     return (home / '.cache/opencode/bin/opencode-pty', home / '.local/share/mise/installs/opencode')
 
 
+def _tcp_entries():
+    """(local, remote, state, inode) of every TCP socket the kernel lists."""
+    entries = []
+    for name in ('tcp', 'tcp6'):
+        try:
+            lines = (PROC_ROOT / 'net' / name).read_text().splitlines()[1:]
+        except (OSError, UnicodeError):
+            continue
+        for line in lines:
+            fields = line.split()
+            if len(fields) > 9:
+                entries.append((fields[1], fields[2], fields[3], fields[9]))
+    return entries
+
+
+def _socket_inodes(pid):
+    inodes = set()
+    try:
+        for link in (PROC_ROOT / str(pid) / 'fd').iterdir():
+            try:
+                target = os.readlink(link)
+            except OSError:
+                continue
+            if target.startswith('socket:[') and target.endswith(']'):
+                inodes.add(target[8:-1])
+    except OSError as exc:
+        raise MessageError('identity_unproven: process sockets unavailable') from exc
+    return inodes
+
+
+def _descendants(root):
+    children = {}
+    try:
+        names = [p.name for p in PROC_ROOT.iterdir() if p.name.isdigit()]
+    except OSError as exc:
+        raise MessageError('identity_unproven: process table unavailable') from exc
+    for name in names:
+        try:
+            raw = (PROC_ROOT / name / 'stat').read_text()
+            children.setdefault(int(raw[raw.rfind(')') + 2:].split()[1]), []).append(int(name))
+        except (OSError, ValueError, IndexError):
+            continue
+    found, todo = {root}, [root]
+    while todo:
+        for child in children.get(todo.pop(), []):
+            if child not in found:
+                found.add(child)
+                todo.append(child)
+    return found
+
+
+def pane_connected_to_server(shell_pid, server_pid):
+    """True when a process under the pane shell holds the client end of a TCP connection
+    whose other end belongs to the server in the chain. Both ends are matched by their
+    4-tuple and by inode, so a server nobody in that pane is talking to is not accepted.
+    """
+    entries = _tcp_entries()
+    server_inodes = _socket_inodes(server_pid)
+    client_inodes = set()
+    for pid in _descendants(shell_pid):
+        try:
+            client_inodes |= _socket_inodes(pid)
+        except MessageError:
+            continue
+    established = [e for e in entries if e[2] == '01']
+    by_tuple = {(e[0], e[1]): e[3] for e in established}
+    for local, remote, _, inode in established:
+        if inode in client_inodes and by_tuple.get((remote, local)) in server_inodes:
+            return True
+    return False
+
+
 OPENCODE_SESSION = re.compile(r'^ses_[A-Za-z0-9]{8,64}$')
 
 
@@ -220,7 +297,8 @@ def opencode_command(chain):
         raise MessageError('identity_unproven: opencode service chain incomplete')
     shell, pty, server, manager = ordered[daemon - 1], ordered[daemon], ordered[daemon + 1], ordered[daemon + 2]
     for pid in ordered[:daemon + 2]:
-        observe(pid)
+        if is_brokered(observe(pid)):
+            raise MessageError('identity_unproven: brokered_execution_requires_client_binding')
     manager_seen = process_manager(manager)
     if manager_seen['start'] != chain[manager]:
         raise MessageError('identity_unproven: process identity changed')
@@ -352,6 +430,14 @@ class Runtime:
                 found.append(info)
         if len(found) != 1:
             raise MessageError('identity_unproven: caller missing, changed or ambiguous')
+        # Two OpenCode panes share one service and any command of one could claim the
+        # other's session, so this path serves a single OpenCode pane and fails closed.
+        if sum(1 for info in agents if isinstance(info, dict) and info.get('agent') == 'opencode') != 1:
+            raise MessageError('identity_unproven: more than one opencode pane')
+        shell_pid = self.read('pane', 'process-info', '--pane', found[0]['pane_id']).get('process_info', {}).get('shell_pid')
+        server_pid = [pid for pid in proof['path'] if proof['path'][pid].get('argv', [''])[1:2] == ['serve']]
+        if type(shell_pid) is not int or len(server_pid) != 1 or not pane_connected_to_server(shell_pid, server_pid[0]):
+            raise MessageError('identity_unproven: opencode pane not connected to the service')
         observed = self.get(found[0]['pane_id'])
         if not same_endpoint(found[0], observed):
             raise MessageError('identity_unproven: caller changed')
