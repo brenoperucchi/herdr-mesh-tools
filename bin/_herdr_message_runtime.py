@@ -217,36 +217,15 @@ def _socket_inodes(pid):
     return inodes
 
 
-def _descendants(root):
-    children = {}
-    try:
-        names = [p.name for p in PROC_ROOT.iterdir() if p.name.isdigit()]
-    except OSError as exc:
-        raise MessageError('identity_unproven: process table unavailable') from exc
-    for name in names:
-        try:
-            raw = (PROC_ROOT / name / 'stat').read_text()
-            children.setdefault(int(raw[raw.rfind(')') + 2:].split()[1]), []).append(int(name))
-        except (OSError, ValueError, IndexError):
-            continue
-    found, todo = {root}, [root]
-    while todo:
-        for child in children.get(todo.pop(), []):
-            if child not in found:
-                found.add(child)
-                todo.append(child)
-    return found
-
-
-def pane_connected_to_server(shell_pid, server_pid):
-    """True when a process under the pane shell holds the client end of a TCP connection
-    whose other end belongs to the server in the chain. Both ends are matched by their
-    4-tuple and by inode, so a server nobody in that pane is talking to is not accepted.
+def pane_connected_to_server(client_pids, server_pid):
+    """True when one of the pane's foreground processes holds the client end of a TCP
+    connection whose other end belongs to the server in the chain. Both ends are matched
+    by their 4-tuple and by inode; only the listed processes count, not the whole tree.
     """
     entries = _tcp_entries()
     server_inodes = _socket_inodes(server_pid)
     client_inodes = set()
-    for pid in _descendants(shell_pid):
+    for pid in client_pids:
         try:
             client_inodes |= _socket_inodes(pid)
         except MessageError:
@@ -328,7 +307,7 @@ def opencode_command(chain):
     values = env.get('OPENCODE_SESSION_ID', [])
     if env.get('OPENCODE') != ['1'] or len(values) != 1 or not OPENCODE_SESSION.match(values[0]):
         raise MessageError('identity_unproven: opencode session not proven')
-    return dict(session=values[0], path=observations)
+    return dict(session=values[0], path=observations, server=server)
 
 
 def local_context():
@@ -416,47 +395,64 @@ class Runtime:
         return info
 
     def opencode_caller(self, chain, proof):
+        wanted = dict(kind='id', source='herdr:opencode', value=proof['session'])
+
+        def select(agents):
+            """The single OpenCode pane of this session; two OpenCode panes close the path."""
+            found = []
+            for info in agents:
+                if not isinstance(info, dict) or not isinstance(info.get('pane_id'), str) or not info['pane_id']:
+                    raise MessageError('identity_unproven: invalid agent observation')
+                session = info.get('agent_session')
+                if (info.get('agent') == 'opencode' and isinstance(session, dict) and
+                        {k: session.get(k) for k in wanted} == wanted):
+                    found.append(info)
+            if len(found) != 1:
+                raise MessageError('identity_unproven: caller missing, changed or ambiguous')
+            # Two OpenCode panes share one service and a command of either could claim the
+            # other's session, so this path serves a single OpenCode pane and fails closed.
+            if sum(1 for info in agents if info.get('agent') == 'opencode') != 1:
+                raise MessageError('identity_unproven: more than one opencode pane')
+            return found[0]
+
+        def connected(info):
+            proc = self.read('pane', 'process-info', '--pane', info['pane_id']).get('process_info')
+            if not isinstance(proc, dict) or not isinstance(proc.get('foreground_processes'), list):
+                raise MessageError('identity_unproven: malformed process info')
+            if type(proc.get('shell_pid')) is not int or proc['shell_pid'] <= 0:
+                raise MessageError('identity_unproven: shell not observed')
+            if not all(isinstance(p, dict) and type(p.get('pid')) is int and p['pid'] > 0
+                       for p in proc['foreground_processes']):
+                raise MessageError('identity_unproven: malformed foreground processes')
+            clients = {p['pid'] for p in proc['foreground_processes']}
+            if not clients or not pane_connected_to_server(clients, proof['server']):
+                raise MessageError('identity_unproven: opencode pane not connected to the service')
+            return proc
+
         agents = self.read('agent', 'list').get('agents')
         if not isinstance(agents, list):
             raise MessageError('identity_unproven: invalid agent list')
-        wanted = dict(kind='id', source='herdr:opencode', value=proof['session'])
-        found = []
-        for info in agents:
-            if not isinstance(info, dict) or not isinstance(info.get('pane_id'), str) or not info['pane_id']:
-                raise MessageError('identity_unproven: invalid agent observation')
-            session = info.get('agent_session')
-            if (info.get('agent') == 'opencode' and isinstance(session, dict) and
-                    {k: session.get(k) for k in wanted} == wanted):
-                found.append(info)
-        if len(found) != 1:
-            raise MessageError('identity_unproven: caller missing, changed or ambiguous')
-        # Two OpenCode panes share one service and any command of one could claim the
-        # other's session, so this path serves a single OpenCode pane and fails closed.
-        if sum(1 for info in agents if isinstance(info, dict) and info.get('agent') == 'opencode') != 1:
-            raise MessageError('identity_unproven: more than one opencode pane')
-        shell_pid = self.read('pane', 'process-info', '--pane', found[0]['pane_id']).get('process_info', {}).get('shell_pid')
-        server_pid = [pid for pid in proof['path'] if proof['path'][pid].get('argv', [''])[1:2] == ['serve']]
-        if type(shell_pid) is not int or len(server_pid) != 1 or not pane_connected_to_server(shell_pid, server_pid[0]):
-            raise MessageError('identity_unproven: opencode pane not connected to the service')
-        observed = self.get(found[0]['pane_id'])
-        if not same_endpoint(found[0], observed):
+        chosen = select(agents)
+        proc = connected(chosen)
+        observed = self.get(chosen['pane_id'])
+        if not same_endpoint(chosen, observed):
             raise MessageError('identity_unproven: caller changed')
         unique_caller_session(endpoint(observed), agents)
         final_agents = self.read('agent', 'list').get('agents')
         if not isinstance(final_agents, list):
             raise MessageError('identity_unproven: invalid agent list')
         unique_caller_session(endpoint(observed), final_agents)
-        again_found = [info for info in final_agents if isinstance(info, dict) and
-                       info.get('agent') == 'opencode' and isinstance(info.get('agent_session'), dict) and
-                       {k: info['agent_session'].get(k) for k in wanted} == wanted]
-        if len(again_found) != 1 or not same_endpoint(again_found[0], observed):
+        again_chosen = select(final_agents)
+        if not same_endpoint(again_chosen, observed):
             raise MessageError('identity_unproven: caller changed')
         final = self.get(observed['pane_id'])
         if not same_endpoint(observed, final):
             raise MessageError('identity_unproven: caller endpoint changed')
+        if connected(final) != proc:
+            raise MessageError('identity_unproven: caller endpoint changed')
         again = opencode_command(chain)
         if (again is None or again['session'] != proof['session'] or again['path'] != proof['path'] or
-                ancestors() != chain):
+                again['server'] != proof['server'] or ancestors() != chain):
             raise MessageError('identity_unproven: process context changed')
         return endpoint(final)
 

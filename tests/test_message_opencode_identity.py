@@ -67,7 +67,14 @@ def world(monkeypatch):
     monkeypatch.setattr(rt, 'read', read)
     monkeypatch.setattr(rt, 'get', lambda _: copy.deepcopy(info))
     monkeypatch.connected = [True]
-    monkeypatch.setattr(module, 'pane_connected_to_server', lambda shell, server: monkeypatch.connected[0], raising=False)
+    monkeypatch.seen = []
+    def connected(clients, server):
+        monkeypatch.seen.append((set(clients), server))
+        value = monkeypatch.connected[0]
+        if isinstance(value, list):
+            return value.pop(0) if value else False
+        return value
+    monkeypatch.setattr(module, 'pane_connected_to_server', connected, raising=False)
     return rt, chain, observations, environments, info
 
 
@@ -399,19 +406,98 @@ def _fake_proc(tmp_path, monkeypatch, *, client_connects=True, server_owns_peer=
 
 def test_connection_between_pane_client_and_server_is_proven_by_inode(tmp_path, monkeypatch):
     _fake_proc(tmp_path, monkeypatch)
-    assert module.pane_connected_to_server(900, 305) is True
+    assert module.pane_connected_to_server({901}, 305) is True
 
 
 def test_client_outside_the_pane_does_not_count(tmp_path, monkeypatch):
     _fake_proc(tmp_path, monkeypatch, client_connects=False)
-    assert module.pane_connected_to_server(900, 305) is False
+    assert module.pane_connected_to_server({901}, 305) is False
 
 
 def test_peer_end_not_owned_by_the_server_does_not_count(tmp_path, monkeypatch):
     _fake_proc(tmp_path, monkeypatch, server_owns_peer=False)
-    assert module.pane_connected_to_server(900, 305) is False
+    assert module.pane_connected_to_server({901}, 305) is False
 
 
 def test_connection_that_is_not_established_does_not_count(tmp_path, monkeypatch):
     _fake_proc(tmp_path, monkeypatch, state='06')
-    assert module.pane_connected_to_server(900, 305) is False
+    assert module.pane_connected_to_server({901}, 305) is False
+
+
+def test_connection_held_by_a_process_that_is_not_a_pane_foreground_client_does_not_count(tmp_path, monkeypatch):
+    _fake_proc(tmp_path, monkeypatch)
+    assert module.pane_connected_to_server({900}, 305) is False
+    assert module.pane_connected_to_server({400}, 305) is False
+
+
+@pytest.mark.parametrize('value', [None, [], 'x', {'shell_pid': 0, 'foreground_processes': []},
+                                   {'shell_pid': 900, 'foreground_processes': 'x'},
+                                   {'shell_pid': 900, 'foreground_processes': [{'pid': None}]},
+                                   {'shell_pid': 900, 'foreground_processes': []}])
+def test_malformed_pane_process_info_is_a_structured_refusal(world, monkeypatch, value):
+    rt, chain, observations, environments, info = world
+
+    def read(*args):
+        if args[:2] == ('pane', 'process-info'):
+            return {'process_info': value}
+        return {'agents': [copy.deepcopy(info)]}
+    monkeypatch.setattr(rt, 'read', read)
+    with pytest.raises(MessageError, match='identity_unproven'):
+        rt.caller()
+
+
+def test_second_opencode_pane_appearing_only_in_the_final_list_is_refused(world, monkeypatch):
+    rt, chain, observations, environments, info = world
+    other = opencode_pane('other', 'ses_other0000000000000000')
+    lists = [0]
+
+    def read(*args):
+        if args[:2] == ('pane', 'process-info'):
+            return {'process_info': {'shell_pid': 900, 'foreground_processes': [{'pid': 901}]}}
+        lists[0] += 1
+        return {'agents': [copy.deepcopy(info)] + ([copy.deepcopy(other)] if lists[0] > 2 else [])}
+    monkeypatch.setattr(rt, 'read', read)
+    with pytest.raises(MessageError, match='more than one opencode pane'):
+        rt.caller()
+
+
+def test_connection_that_vanishes_before_acceptance_is_refused(world, monkeypatch):
+    rt, chain, observations, environments, info = world
+    monkeypatch.connected[0] = [True, False]
+    with pytest.raises(MessageError, match='not connected to the service'):
+        rt.caller()
+
+
+def test_server_is_the_validated_pid_even_if_another_link_has_serve_as_argument(world, monkeypatch):
+    rt, chain, observations, environments, info = world
+    observations[20]['argv'] = ['bash', 'serve']
+    assert rt.caller() == info
+    assert monkeypatch.seen and all(server == 12 and clients == {901} for clients, server in monkeypatch.seen)
+
+
+def test_server_pid_that_changes_between_observations_is_refused(world, monkeypatch):
+    rt, chain, observations, environments, info = world
+    real = module.opencode_command
+    calls = [0]
+
+    def shifting(c):
+        result = real(c)
+        calls[0] += 1
+        if calls[0] > 1 and result:
+            result = dict(result, server=result['server'] + 1)
+        return result
+    monkeypatch.setattr(module, 'opencode_command', shifting)
+    with pytest.raises(MessageError, match='process context changed'):
+        rt.caller()
+
+
+def test_non_positive_shell_pid_is_refused(world, monkeypatch):
+    rt, chain, observations, environments, info = world
+
+    def read(*args):
+        if args[:2] == ('pane', 'process-info'):
+            return {'process_info': {'shell_pid': -5, 'foreground_processes': [{'pid': 901}]}}
+        return {'agents': [copy.deepcopy(info)]}
+    monkeypatch.setattr(rt, 'read', read)
+    with pytest.raises(MessageError, match='shell not observed'):
+        rt.caller()

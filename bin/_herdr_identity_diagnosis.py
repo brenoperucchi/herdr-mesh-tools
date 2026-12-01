@@ -29,7 +29,7 @@ UNAVAILABLE = {'herdr_read_failed', 'endpoint_missing', 'process ancestry unavai
                'shell not observed', 'malformed foreground processes', 'foreground not observed',
                'process command unavailable', 'invalid agent observation',
                'process environment unavailable', 'process cgroup unavailable',
-               'process sockets unavailable', 'process table unavailable'}
+               'process sockets unavailable'}
 
 
 class InputError(ValueError):
